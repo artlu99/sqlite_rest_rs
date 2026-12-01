@@ -1,0 +1,203 @@
+use crate::error::{AppResult, ServerError};
+use crate::prefer::{Preference, ResolutionMethod, ReturnMethod};
+use crate::query::filter::parse_filters_from_query;
+use crate::query::ident::quote_ident;
+use crate::query::CompiledQuery;
+use axum::http::Uri;
+use rusqlite::types::Value as SqlValue;
+use serde_json::{Map, Value as JsonValue};
+use std::collections::BTreeSet;
+
+pub fn compile_insert(
+    table: &str,
+    uri: &Uri,
+    rows: &[Map<String, JsonValue>],
+    preference: Preference,
+) -> AppResult<CompiledQuery> {
+    if rows.is_empty() {
+        return Err(ServerError::bad_request("no data to insert"));
+    }
+
+    let columns: BTreeSet<String> = rows.iter().flat_map(|row| row.keys().cloned()).collect();
+    if columns.is_empty() {
+        return Err(ServerError::bad_request("no columns to insert"));
+    }
+
+    let table_sql = quote_ident(table)?;
+    let col_sql: Vec<String> = columns
+        .iter()
+        .map(|c| quote_ident(c))
+        .collect::<AppResult<_>>()?;
+    let placeholders_row = format!("({})", vec!["?"; columns.len()].join(", "));
+    let values_sql = vec![placeholders_row.as_str(); rows.len()].join(", ");
+
+    let mut sql = format!(
+        "insert into {table_sql} ({}) values {values_sql}",
+        col_sql.join(", ")
+    );
+
+    match preference.resolution {
+        ResolutionMethod::None => {}
+        ResolutionMethod::IgnoreDuplicates | ResolutionMethod::MergeDuplicates => {
+            let conflict_cols = on_conflict_columns(uri)?;
+            let conflict_clause = if conflict_cols.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " ({})",
+                    conflict_cols
+                        .iter()
+                        .map(|c| quote_ident(c))
+                        .collect::<AppResult<Vec<_>>>()?
+                        .join(", ")
+                )
+            };
+            match preference.resolution {
+                ResolutionMethod::IgnoreDuplicates => {
+                    sql.push_str(&format!(" on conflict{conflict_clause} do nothing"));
+                }
+                ResolutionMethod::MergeDuplicates => {
+                    let sets: Vec<String> = columns
+                        .iter()
+                        .map(|c| {
+                            let q = quote_ident(c)?;
+                            Ok(format!("{q} = excluded.{q}"))
+                        })
+                        .collect::<AppResult<_>>()?;
+                    sql.push_str(&format!(
+                        " on conflict{conflict_clause} do update set {}",
+                        sets.join(", ")
+                    ));
+                }
+                ResolutionMethod::None => {}
+            }
+        }
+    }
+
+    if preference.return_method == ReturnMethod::Representation {
+        sql.push_str(" returning *");
+    }
+
+    let mut params = Vec::new();
+    for row in rows {
+        for col in &columns {
+            params.push(json_to_sql(row.get(col).unwrap_or(&JsonValue::Null)));
+        }
+    }
+
+    Ok(CompiledQuery::new(sql, params))
+}
+
+pub fn compile_update(
+    table: &str,
+    uri: &Uri,
+    row: &Map<String, JsonValue>,
+    require_filter: bool,
+    preference: Preference,
+) -> AppResult<CompiledQuery> {
+    if row.is_empty() {
+        return Err(ServerError::bad_request("no columns to insert"));
+    }
+
+    let table_sql = quote_ident(table)?;
+    let columns: BTreeSet<_> = row.keys().cloned().collect();
+    let mut params = Vec::new();
+    let mut sets = Vec::new();
+    for col in &columns {
+        sets.push(format!("{} = ?", quote_ident(col)?));
+        params.push(json_to_sql(row.get(col).unwrap_or(&JsonValue::Null)));
+    }
+
+    let mut sql = format!("update {table_sql} set {}", sets.join(", "));
+    let filters = parse_filters_from_query(uri)?;
+    if require_filter && filters.is_empty() {
+        return Err(ServerError::bad_request(
+            "expect to specifiy primary key query",
+        ));
+    }
+    if !filters.is_empty() {
+        let mut exprs = Vec::new();
+        for f in filters {
+            exprs.push(f.expr);
+            params.extend(f.values);
+        }
+        sql.push_str(" where ");
+        sql.push_str(&exprs.join(" and "));
+    }
+
+    if preference.return_method == ReturnMethod::Representation {
+        sql.push_str(" returning *");
+    }
+
+    Ok(CompiledQuery::new(sql, params))
+}
+
+pub fn compile_update_single(
+    table: &str,
+    uri: &Uri,
+    row: &Map<String, JsonValue>,
+    preference: Preference,
+) -> AppResult<CompiledQuery> {
+    compile_update(table, uri, row, true, preference)
+}
+
+pub fn compile_delete(
+    table: &str,
+    uri: &Uri,
+    preference: Preference,
+) -> AppResult<CompiledQuery> {
+    let table_sql = quote_ident(table)?;
+    let mut sql = format!("delete from {table_sql}");
+    let mut params = Vec::new();
+    let filters = parse_filters_from_query(uri)?;
+    if !filters.is_empty() {
+        let mut exprs = Vec::new();
+        for f in filters {
+            exprs.push(f.expr);
+            params.extend(f.values);
+        }
+        sql.push_str(" where ");
+        sql.push_str(&exprs.join(" and "));
+    }
+    if preference.return_method == ReturnMethod::Representation {
+        sql.push_str(" returning *");
+    }
+    Ok(CompiledQuery::new(sql, params))
+}
+
+fn on_conflict_columns(uri: &Uri) -> AppResult<Vec<String>> {
+    let Some(query) = uri.query() else {
+        return Ok(vec![]);
+    };
+    for pair in query.split('&') {
+        let mut it = pair.splitn(2, '=');
+        let key = it.next().unwrap_or_default();
+        if key == "on_conflict" {
+            let value = it.next().unwrap_or_default();
+            return Ok(value
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect());
+        }
+    }
+    Ok(vec![])
+}
+
+fn json_to_sql(value: &JsonValue) -> SqlValue {
+    match value {
+        JsonValue::Null => SqlValue::Null,
+        JsonValue::Bool(v) => SqlValue::Integer(i64::from(*v)),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                SqlValue::Integer(i)
+            } else if let Some(f) = n.as_f64() {
+                SqlValue::Real(f)
+            } else {
+                SqlValue::Text(n.to_string())
+            }
+        }
+        JsonValue::String(s) => SqlValue::Text(s.clone()),
+        other => SqlValue::Text(other.to_string()),
+    }
+}

@@ -1,0 +1,39 @@
+[package]
+name = "sqlite_rest_rs"
+version = "0.1.0"
+edition = "2024"
+description = "PostgREST-compatible REST API over SQLite (Rust rewrite skeleton)"
+license = "MIT"
+readme = "README.md"
+
+[lib]
+name = "sqlite_rest_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sqlite-rest"
+path = "src/main.rs"
+
+[dependencies]
+
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+jsonwebtoken = "9"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+jsonwebtoken = "9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,274 @@
+use crate::allowlist::require_allowlisted_table;
+use crate::auth::require_jwt;
+use crate::config::ServeConfig;
+use crate::db::Db;
+use crate::error::{AppResult, ServerError};
+use crate::prefer::{parse_preference, CountMethod, ReturnMethod};
+use crate::query::{
+    compile_content_range, compile_delete, compile_exact_count, compile_insert, compile_select,
+    compile_update, compile_update_single,
+};
+use crate::state::AppState;
+use crate::token_cache::TokenFileCache;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{middleware, Json, Router};
+use serde_json::{Map, Value as JsonValue};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tower_http::cors::CorsLayer;
+use tower_http::trace::TraceLayer;
+
+pub struct App {
+    router: Router,
+    addr: SocketAddr,
+}
+
+impl App {
+    pub async fn run(self) -> AppResult<()> {
+        let listener = TcpListener::bind(self.addr)
+            .await
+            .map_err(ServerError::internal)?;
+        tracing::info!(addr = %self.addr, "server started");
+        axum::serve(listener, self.router)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .map_err(ServerError::internal)
+    }
+
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+}
+
+pub fn build_app(config: ServeConfig) -> AppResult<App> {
+    let db = Db::open(&config.db_dsn)?;
+    let state = Arc::new(AppState {
+        db,
+        allowlist: config.allowlist(),
+        token_cache: TokenFileCache::new(config.auth_token_file.clone()),
+    });
+
+    let addr = parse_addr(&config.http_addr)?;
+    let router = api_router(state);
+    Ok(App { router, addr })
+}
+
+pub fn build_test_app(state: Arc<AppState>) -> Router {
+    api_router(state)
+}
+
+fn api_router(state: Arc<AppState>) -> Router {
+    let table_routes = Router::new()
+        .route(
+            "/{table}",
+            get(handle_select)
+                .post(handle_insert)
+                .patch(handle_update)
+                .put(handle_update_single)
+                .delete(handle_delete),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_allowlisted_table,
+        ))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_jwt));
+
+    Router::new()
+        .merge(table_routes)
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn parse_addr(raw: &str) -> AppResult<SocketAddr> {
+    // Go default ":8080" means all interfaces; normalize for Rust SocketAddr.
+    let normalized = if let Some(port) = raw.strip_prefix(':') {
+        format!("0.0.0.0:{port}")
+    } else {
+        raw.to_string()
+    };
+    normalized
+        .parse()
+        .map_err(|err| ServerError::bad_request(format!("invalid --http-addr: {err}")))
+}
+
+async fn handle_select(
+    State(state): State<Arc<AppState>>,
+    Path(table): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let preference = parse_preference(&headers)?;
+    let select = compile_select(&table, &uri, &headers)?;
+    let rows = state.db_query_maps(select).await?;
+
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response_headers.insert(header::SERVER, HeaderValue::from_static("sqlite-rest-rs"));
+
+    let mut status = StatusCode::OK;
+    let mut total = "*".to_string();
+    if preference.count == CountMethod::Exact {
+        status = StatusCode::PARTIAL_CONTENT;
+        let count_q = compile_exact_count(&table, &uri)?;
+        total = state.db_query_count(count_q).await?.to_string();
+    }
+    if let Some(range) = compile_content_range(&uri, &headers, &total) {
+        response_headers.insert("Range-Unit", HeaderValue::from_static("items"));
+        response_headers.insert(
+            "Content-Range",
+            HeaderValue::from_str(&range).map_err(ServerError::internal)?,
+        );
+    }
+
+    Ok((status, response_headers, Json(rows)).into_response())
+}
+
+async fn handle_insert(
+    State(state): State<Arc<AppState>>,
+    Path(table): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<Response> {
+    let preference = parse_preference(&headers)?;
+    let rows = parse_payload_rows(&headers, &body)?;
+    let compiled = compile_insert(&table, &uri, &rows, preference)?;
+
+    if preference.return_method == ReturnMethod::Representation {
+        let returned = state.db_query_maps(compiled).await?;
+        return Ok(json_status(StatusCode::CREATED, returned));
+    }
+
+    state.db_execute(compiled).await?;
+    Ok(empty_status(StatusCode::CREATED))
+}
+
+async fn handle_update(
+    State(state): State<Arc<AppState>>,
+    Path(table): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<Response> {
+    let preference = parse_preference(&headers)?;
+    let row = parse_payload_object(&headers, &body)?;
+    let compiled = compile_update(&table, &uri, &row, false, preference)?;
+
+    if preference.return_method == ReturnMethod::Representation {
+        let returned = state.db_query_maps(compiled).await?;
+        return Ok(json_status(StatusCode::ACCEPTED, returned));
+    }
+
+    state.db_execute(compiled).await?;
+    Ok(empty_status(StatusCode::ACCEPTED))
+}
+
+async fn handle_update_single(
+    State(state): State<Arc<AppState>>,
+    Path(table): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<Response> {
+    let preference = parse_preference(&headers)?;
+    let row = parse_payload_object(&headers, &body)?;
+    let compiled = compile_update_single(&table, &uri, &row, preference)?;
+
+    if preference.return_method == ReturnMethod::Representation {
+        let returned = state.db_query_maps(compiled).await?;
+        return Ok(json_status(StatusCode::OK, returned));
+    }
+
+    state.db_execute(compiled).await?;
+    Ok(empty_status(StatusCode::OK))
+}
+
+async fn handle_delete(
+    State(state): State<Arc<AppState>>,
+    Path(table): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let preference = parse_preference(&headers)?;
+    let compiled = compile_delete(&table, &uri, preference)?;
+
+    if preference.return_method == ReturnMethod::Representation {
+        let returned = state.db_query_maps(compiled).await?;
+        return Ok(json_status(StatusCode::ACCEPTED, returned));
+    }
+
+    state.db_execute(compiled).await?;
+    Ok(empty_status(StatusCode::ACCEPTED))
+}
+
+fn parse_payload_rows(headers: &HeaderMap, body: &Bytes) -> AppResult<Vec<Map<String, JsonValue>>> {
+    ensure_json_content_type(headers)?;
+    let value: JsonValue =
+        serde_json::from_slice(body).map_err(|err| ServerError::bad_request(err.to_string()))?;
+    match value {
+        JsonValue::Array(items) => items
+            .into_iter()
+            .map(|item| match item {
+                JsonValue::Object(map) => Ok(map),
+                _ => Err(ServerError::bad_request(
+                    "insert array items must be objects",
+                )),
+            })
+            .collect(),
+        JsonValue::Object(map) => Ok(vec![map]),
+        _ => Err(ServerError::bad_request(
+            "insert payload must be object or array",
+        )),
+    }
+}
+
+fn parse_payload_object(headers: &HeaderMap, body: &Bytes) -> AppResult<Map<String, JsonValue>> {
+    let mut rows = parse_payload_rows(headers, body)?;
+    if rows.len() != 1 {
+        return Err(ServerError::bad_request("too many data to update"));
+    }
+    Ok(rows.remove(0))
+}
+
+fn ensure_json_content_type(headers: &HeaderMap) -> AppResult<()> {
+    let Some(raw) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Err(ServerError::unsupported_media_type());
+    };
+    let mt = raw.split(';').next().unwrap_or_default().trim();
+    if !mt.eq_ignore_ascii_case("application/json") {
+        return Err(ServerError::unsupported_media_type());
+    }
+    Ok(())
+}
+
+fn empty_status(status: StatusCode) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::SERVER, HeaderValue::from_static("sqlite-rest-rs"));
+    (status, headers).into_response()
+}
+
+fn json_status(status: StatusCode, body: impl serde::Serialize) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::SERVER, HeaderValue::from_static("sqlite-rest-rs"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    (status, headers, Json(body)).into_response()
+}
