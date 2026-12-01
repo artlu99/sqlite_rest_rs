@@ -3,7 +3,7 @@ use crate::auth::require_jwt;
 use crate::config::ServeConfig;
 use crate::db::Db;
 use crate::error::{AppResult, ServerError};
-use crate::prefer::{parse_preference, CountMethod, ReturnMethod};
+use crate::prefer::{CountMethod, ReturnMethod, parse_preference};
 use crate::query::{
     compile_content_range, compile_delete, compile_exact_count, compile_insert, compile_select,
     compile_update, compile_update_single,
@@ -12,10 +12,10 @@ use crate::state::AppState;
 use crate::token_cache::TokenFileCache;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{middleware, Json, Router};
+use axum::{Json, Router, middleware};
 use serde_json::{Map, Value as JsonValue};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -86,6 +86,18 @@ fn api_router(state: Arc<AppState>) -> Router {
 }
 
 async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        // Go handles both SIGINT and SIGTERM; containers stop with SIGTERM.
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }
 
@@ -216,31 +228,34 @@ async fn handle_delete(
 
 fn parse_payload_rows(headers: &HeaderMap, body: &Bytes) -> AppResult<Vec<Map<String, JsonValue>>> {
     ensure_json_content_type(headers)?;
+    // Go's getInputPayload swallows JSON decode errors and falls through to
+    // ErrUnsupportedMediaType, so every malformed payload is a 415.
     let value: JsonValue =
-        serde_json::from_slice(body).map_err(|err| ServerError::bad_request(err.to_string()))?;
+        serde_json::from_slice(body).map_err(|_| ServerError::unsupported_media_type())?;
     match value {
         JsonValue::Array(items) => items
             .into_iter()
             .map(|item| match item {
                 JsonValue::Object(map) => Ok(map),
-                _ => Err(ServerError::bad_request(
-                    "insert array items must be objects",
-                )),
+                _ => Err(ServerError::unsupported_media_type()),
             })
             .collect(),
         JsonValue::Object(map) => Ok(vec![map]),
-        _ => Err(ServerError::bad_request(
-            "insert payload must be object or array",
-        )),
+        _ => Err(ServerError::unsupported_media_type()),
     }
 }
 
 fn parse_payload_object(headers: &HeaderMap, body: &Bytes) -> AppResult<Map<String, JsonValue>> {
-    let mut rows = parse_payload_rows(headers, body)?;
-    if rows.len() != 1 {
+    // Match Go CompileAsUpdate's check order: columns, then row count.
+    let rows = parse_payload_rows(headers, body)?;
+    let has_columns = rows.iter().any(|row| !row.is_empty());
+    if !has_columns {
+        return Err(ServerError::bad_request("no columns to insert"));
+    }
+    if rows.len() > 1 {
         return Err(ServerError::bad_request("too many data to update"));
     }
-    Ok(rows.remove(0))
+    Ok(rows.into_iter().next().unwrap())
 }
 
 fn ensure_json_content_type(headers: &HeaderMap) -> AppResult<()> {

@@ -3,7 +3,7 @@ use crate::state::AppState;
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::Response;
-use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::Deserialize;
 use std::sync::Arc;
 

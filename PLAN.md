@@ -77,6 +77,8 @@ Reference: `/home/artlu/others_repos/sqlite-rest/server_errors.go`, `server.go`
 - [x] Status mapping: 400 / 401 / 403 / 415 / 500
 - [x] Set `Server` response header
 - [ ] Map rusqlite “no such table” / constraint errors to stable client-facing messages (match Go/`postgrest-go` expectations where practical)
+- [x] Bad `limit`/`offset`/`Range` values → `500` with Go strconv error text (plain-error mapping parity, [`src/query/select.rs`](src/query/select.rs))
+- [x] Malformed JSON payload on write routes → `415` (Go `getInputPayload` swallows decode errors and falls through to `ErrUnsupportedMediaType` — verified against the live Go server)
 - [x] Empty select result must be `[]` not `null` ([`tests/select.rs`](tests/select.rs))
 - [x] Unsupported media type when `Content-Type` is not JSON on write routes
 
@@ -94,7 +96,7 @@ File: [`src/query/filter.rs`](src/query/filter.rs)
 - [x] Quote identifiers; reject unsafe names ([`src/query/ident.rs`](src/query/ident.rs))
 - [x] Unit/integration tests: `and` / `or` / `not` nesting ([`src/query/filter.rs`](src/query/filter.rs), [`tests/select.rs`](tests/select.rs))
 - [x] Unit tests: `in.(1,2,3)`, `is.null`, `col.not.eq.x`
-- [x] URL-decoding of query values (basic `%` / `+` decoder in filter module)
+- [x] URL-decoding of query values (basic `%` / `+` decoder in filter module; now also applied to `select`/`order`/`limit`/`offset`/`on_conflict`). Go `net/url` ParseQuery semantics matched: pairs with `;` in the segment or invalid percent escapes are dropped; param names match exactly (case-sensitive `Get`/`Has`)
 - [ ] Confirm `ilike` lower() emulation matches intended SQLite behavior; document deviation from Postgres
 - [x] Unbalanced parens → `400` (unit test); fuzz/property still optional
 
@@ -107,9 +109,9 @@ Reference: Go `CompileAsSelect`, `CompileAsExactCount`, `CompileContentRangeHead
 File: [`src/query/select.rs`](src/query/select.rs)
 
 - [x] `select`, `order`, `limit`, `offset`, `Range` header
-- [x] `Prefer: count=exact` → second count query + `206` + `Content-Range` / `Range-Unit`
+- [x] `Prefer: count=exact` → second count query + `206` + `Content-Range` / `Range-Unit` (Content-Range/Range arithmetic wraps like Go's int64; empty `Range:` header falls through to query params; empty select/order/on_conflict parts pass through verbatim so SQLite surfaces its syntax error as `500`)
 - [ ] Vertical filter rename/cast: `new:col` and `col::type` (Go `getSelectResultColumn`) — port or explicitly defer in README
-- [ ] `order` with `asc|desc` + `nullsfirst|nullslast` parity tests
+- [x] `order` with `asc|desc` + `nullsfirst|nullslast` parity tests (direction slots are whitelisted → `400`; Go passes raw text and lets SQLite fail with `500` — intentional strictness, identifiers never interpolate into ORDER BY)
 - [x] Integration tests ported from Go `integration_select_test.go` (core subset in [`tests/select.rs`](tests/select.rs); expand remaining edge cases)
 
 ---
@@ -131,7 +133,7 @@ File: [`src/query/mutate.rs`](src/query/mutate.rs)
 - [x] Insert with `return=representation` returns JSON array of rows + `201`
 - [ ] PATCH/DELETE with `return=representation` return bodies
 - [ ] PUT without filter → `400` hint `expect to specifiy primary key query` (keep Go typo for drop-in? document choice)
-- [ ] Multi-row PATCH payload → `400 too many data to update`
+- [x] Multi-row PATCH payload → `400 too many data to update` ([`tests/insert.rs`](tests/insert.rs); empty payloads `[]` / `[{}]` → `400` hint `no columns to insert`, matching Go's check order)
 
 ---
 
@@ -143,7 +145,7 @@ File: [`src/routes.rs`](src/routes.rs)
 - [x] Auth + allowlist layers
 - [x] CORS permissive + trace layer
 - [x] Normalize `:8080` → `0.0.0.0:8080`
-- [ ] Graceful shutdown already via ctrl-c — verify under load
+- [x] Graceful shutdown on SIGINT **and** SIGTERM (Go parity; containers stop with SIGTERM) — load-drain behavior not yet exercised
 - [ ] Concurrent request safety: `Mutex<Connection>` OK for skeleton; evaluate `r2d2` / connection pool if blocking becomes an issue
 - [x] Do not block tokio runtime: rusqlite work via `spawn_blocking` ([`src/state.rs`](src/state.rs) `db_*` helpers)
 
@@ -181,7 +183,7 @@ Success gate: `cargo test` covers the behaviors above; no ignored failing parity
 
 - [x] README quick start ([`README.md`](README.md))
 - [ ] Expand README with Prefer / filter examples
-- [ ] Document intentional differences from Go (identifier quoting, `return=representation`, `ilike`)
+- [ ] Document intentional differences from Go (identifier quoting, `return=representation`, `ilike`; plus: `select=` accepts a name matching no column → SQLite renders it as a literal string column via its double-quoted-string fallback where Go 500s `no such column`)
 - [ ] Add `examples/bookstore` SQL copy or symlink instructions from Go repo
 - [ ] `cargo run -- serve --help` reviewed for flag names matching Go
 
@@ -190,7 +192,7 @@ Success gate: `cargo test` covers the behaviors above; no ignored failing parity
 ## 10. Release hygiene (later)
 
 - [ ] CI workflow (fmt, clippy -D warnings, test)
-- [ ] `cargo fmt` / `clippy` clean
+- [x] `cargo fmt` / `clippy` clean
 - [ ] Version / `Server` header strategy vs Go `ServerVersion`
 - [ ] License file (MIT) if publishing
 

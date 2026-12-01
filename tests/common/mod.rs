@@ -1,10 +1,10 @@
 #![allow(dead_code)] // shared helpers; not every test file uses every symbol
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
-use axum::Router;
 use http_body_util::BodyExt;
-use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use sqlite_rest_rs::db::Db;
 use sqlite_rest_rs::routes::build_test_app;
@@ -38,9 +38,7 @@ impl TestEnv {
     pub fn mint_token_for_secret(&self, secret: &[u8]) -> String {
         encode(
             &Header::new(Algorithm::HS256),
-            &Claims {
-                sub: "test".into(),
-            },
+            &Claims { sub: "test".into() },
             &EncodingKey::from_secret(secret),
         )
         .unwrap()
@@ -63,15 +61,16 @@ pub fn make_env(allow: &[&str], schema_sql: &str) -> TestEnv {
 
     let state = Arc::new(AppState {
         db,
-        allowlist: allow.iter().map(|s| (*s).to_string()).collect::<HashSet<_>>(),
+        allowlist: allow
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect::<HashSet<_>>(),
         token_cache: TokenFileCache::new(token_file.path()),
     });
 
     let token = encode(
         &Header::new(Algorithm::HS256),
-        &Claims {
-            sub: "test".into(),
-        },
+        &Claims { sub: "test".into() },
         &EncodingKey::from_secret(&secret),
     )
     .unwrap();
@@ -107,10 +106,7 @@ pub async fn body_json(body: Body) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-pub async fn send(
-    app: Router,
-    req: Request<Body>,
-) -> Response<Body> {
+pub async fn send(app: Router, req: Request<Body>) -> Response<Body> {
     app.oneshot(req).await.unwrap()
 }
 

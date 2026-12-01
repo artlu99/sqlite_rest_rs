@@ -1,8 +1,8 @@
 use crate::error::{AppResult, ServerError};
 use crate::prefer::{Preference, ResolutionMethod, ReturnMethod};
-use crate::query::filter::parse_filters_from_query;
-use crate::query::ident::quote_ident;
 use crate::query::CompiledQuery;
+use crate::query::filter::{decode_query_pairs, parse_filters_from_query};
+use crate::query::ident::quote_ident;
 use axum::http::Uri;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value as JsonValue};
@@ -14,13 +14,13 @@ pub fn compile_insert(
     rows: &[Map<String, JsonValue>],
     preference: Preference,
 ) -> AppResult<CompiledQuery> {
-    if rows.is_empty() {
-        return Err(ServerError::bad_request("no data to insert"));
-    }
-
+    // Go checks columns before rows: `[]` and `[{}]` both yield "no columns to insert".
     let columns: BTreeSet<String> = rows.iter().flat_map(|row| row.keys().cloned()).collect();
     if columns.is_empty() {
         return Err(ServerError::bad_request("no columns to insert"));
+    }
+    if rows.is_empty() {
+        return Err(ServerError::bad_request("no data to insert"));
     }
 
     let table_sql = quote_ident(table)?;
@@ -43,11 +43,17 @@ pub fn compile_insert(
             let conflict_clause = if conflict_cols.is_empty() {
                 String::new()
             } else {
+                // Empty parts pass through verbatim like Go: the SQL fails to
+                // prepare and surfaces SQLite's syntax error as a 500.
                 format!(
                     " ({})",
                     conflict_cols
                         .iter()
-                        .map(|c| quote_ident(c))
+                        .map(|c| if c.is_empty() {
+                            Ok(String::new())
+                        } else {
+                            quote_ident(c)
+                        })
                         .collect::<AppResult<Vec<_>>>()?
                         .join(", ")
                 )
@@ -141,11 +147,7 @@ pub fn compile_update_single(
     compile_update(table, uri, row, true, preference)
 }
 
-pub fn compile_delete(
-    table: &str,
-    uri: &Uri,
-    preference: Preference,
-) -> AppResult<CompiledQuery> {
+pub fn compile_delete(table: &str, uri: &Uri, preference: Preference) -> AppResult<CompiledQuery> {
     let table_sql = quote_ident(table)?;
     let mut sql = format!("delete from {table_sql}");
     let mut params = Vec::new();
@@ -169,16 +171,14 @@ fn on_conflict_columns(uri: &Uri) -> AppResult<Vec<String>> {
     let Some(query) = uri.query() else {
         return Ok(vec![]);
     };
-    for pair in query.split('&') {
-        let mut it = pair.splitn(2, '=');
-        let key = it.next().unwrap_or_default();
+    for (key, value) in decode_query_pairs(query) {
         if key == "on_conflict" {
-            let value = it.next().unwrap_or_default();
-            return Ok(value
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect());
+            // Go gates on `v != ""` before splitting; empty value -> no clause.
+            if value.is_empty() {
+                return Ok(vec![]);
+            }
+            // Empty parts are kept: Go emits them verbatim and SQLite 500s.
+            return Ok(value.split(',').map(|s| s.trim().to_string()).collect());
         }
     }
     Ok(vec![])

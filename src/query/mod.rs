@@ -3,9 +3,9 @@ mod ident;
 mod mutate;
 mod select;
 
-pub use filter::{parse_filters_from_query, CompiledParam};
+pub use filter::{CompiledParam, parse_filters_from_query};
 pub use mutate::{compile_delete, compile_insert, compile_update, compile_update_single};
-pub use select::{compile_content_range, compile_exact_count, compile_select, LimitOffset};
+pub use select::{LimitOffset, compile_content_range, compile_exact_count, compile_select};
 
 use rusqlite::types::Value as SqlValue;
 

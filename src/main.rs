@@ -4,7 +4,10 @@ use sqlite_rest_rs::routes;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "sqlite-rest", about = "Serve a RESTful API from a SQLite database")]
+#[command(
+    name = "sqlite-rest",
+    about = "Serve a RESTful API from a SQLite database"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

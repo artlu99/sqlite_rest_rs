@@ -12,13 +12,24 @@ pub struct CompiledParam {
 
 const RESERVED: &[&str] = &["select", "order", "limit", "offset", "on_conflict"];
 
+/// Decode a raw query string into key/value pairs (`%XX` and `+` decoded).
+pub(crate) fn decode_query_pairs(query: &str) -> Vec<(String, String)> {
+    form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
 pub fn parse_filters_from_query(uri: &Uri) -> AppResult<Vec<CompiledParam>> {
     let mut out = Vec::new();
     let Some(query) = uri.query() else {
         return Ok(out);
     };
 
-    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+    // Go skips empty values after decoding: `?id=` produces no clause.
+    for (key, value) in decode_query_pairs(query) {
+        if value.is_empty() {
+            continue;
+        }
         if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(&key)) {
             continue;
         }
@@ -240,19 +251,25 @@ fn tokenize_subqueries(s: &str) -> Vec<String> {
 mod form_urlencoded {
     use std::borrow::Cow;
 
+    /// Mirrors Go net/url ParseQuery: pairs whose segment contains ';' or whose
+    /// key/value hold invalid percent escapes are dropped silently.
     pub fn parse(input: &[u8]) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> + '_ {
         input.split(|&b| b == b'&').filter_map(|pair| {
             if pair.is_empty() {
                 return None;
             }
+            // Go checks the whole key=value segment for ';' before cutting.
+            if pair.contains(&b';') {
+                return None;
+            }
             let mut it = pair.splitn(2, |&b| b == b'=');
-            let key = it.next().unwrap_or_default();
-            let value = it.next().unwrap_or_default();
-            Some((decode(key), decode(value)))
+            let raw_key = it.next().unwrap_or_default();
+            let raw_value = it.next().unwrap_or_default();
+            Some((decode(raw_key)?, decode(raw_value)?))
         })
     }
 
-    fn decode(input: &[u8]) -> Cow<'_, str> {
+    fn decode(input: &[u8]) -> Option<Cow<'_, str>> {
         let mut out = Vec::with_capacity(input.len());
         let mut i = 0;
         let mut changed = false;
@@ -264,25 +281,24 @@ mod form_urlencoded {
                     i += 1;
                 }
                 b'%' if i + 2 < input.len() => {
-                    if let (Some(h), Some(l)) = (from_hex(input[i + 1]), from_hex(input[i + 2])) {
-                        changed = true;
-                        out.push((h << 4) | l);
-                        i += 3;
-                    } else {
-                        out.push(input[i]);
-                        i += 1;
-                    }
+                    let (h, l) = (from_hex(input[i + 1]), from_hex(input[i + 2]));
+                    let byte = h?.checked_mul(16)?.checked_add(l?)?;
+                    changed = true;
+                    out.push(byte);
+                    i += 3;
                 }
+                // Truncated or invalid escape: Go drops the whole pair.
+                b'%' => return None,
                 b => {
                     out.push(b);
                     i += 1;
                 }
             }
         }
-        if changed {
-            Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+        if changed || std::str::from_utf8(input).is_err() {
+            Some(Cow::Owned(String::from_utf8_lossy(&out).into_owned()))
         } else {
-            Cow::Borrowed(std::str::from_utf8(input).unwrap_or_default())
+            Some(Cow::Borrowed(std::str::from_utf8(input).unwrap()))
         }
     }
 

@@ -17,10 +17,7 @@ fn test_table_env() -> TestEnv {
 
 #[tokio::test]
 async fn empty_table_returns_empty_array_not_null() {
-    let env = make_env(
-        &["test"],
-        "CREATE TABLE test (id INTEGER);",
-    );
+    let env = make_env(&["test"], "CREATE TABLE test (id INTEGER);");
     let resp = send(env.app(), get("/test?select=id", &env.bearer())).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp.into_body()).await;
@@ -53,12 +50,9 @@ async fn select_operators_neq_lt_like_in_is() {
     assert_eq!(neq, serde_json::json!([{"id": 2}]));
 
     let like = body_json(
-        send(
-            env.app(),
-            get("/test?select=id&id=neq.1&s=like.c", &auth),
-        )
-        .await
-        .into_body(),
+        send(env.app(), get("/test?select=id&id=neq.1&s=like.c", &auth))
+            .await
+            .into_body(),
     )
     .await;
     assert_eq!(like, serde_json::json!([{"id": 3}]));
@@ -141,10 +135,7 @@ async fn select_order_limit_and_range_headers() {
     assert_eq!(ranged.status(), StatusCode::OK);
     assert_eq!(ranged.headers().get("Content-Range").unwrap(), "3-5/*");
     let rows = body_json(ranged.into_body()).await;
-    assert_eq!(
-        rows,
-        serde_json::json!([{"id": 4}, {"id": 5}, {"id": 6}])
-    );
+    assert_eq!(rows, serde_json::json!([{"id": 4}, {"id": 5}, {"id": 6}]));
 
     let exact = send(
         env.app(),
@@ -195,4 +186,373 @@ async fn unsupported_media_type_on_write() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+async fn bad_request_hint(env: &TestEnv, uri: &str) -> String {
+    let resp = send(env.app(), get(uri, &env.bearer())).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+    let body = body_json(resp.into_body()).await;
+    body["hint"].as_str().expect("hint present").to_string()
+}
+
+#[tokio::test]
+async fn select_subquery_is_rejected() {
+    let env = test_table_env();
+    let hint = bad_request_hint(
+        &env,
+        "/test?select=(select/**/group_concat(id)from/**/test)",
+    )
+    .await;
+    assert!(hint.contains("invalid identifier"), "{hint}");
+}
+
+#[tokio::test]
+async fn select_columns_must_be_plain_identifiers() {
+    let env = test_table_env();
+    for bad in ["title--", "1abc", "s(drop", "test(id)", "*/*"] {
+        let hint = bad_request_hint(&env, &format!("/test?select={bad}")).await;
+        assert!(hint.contains("invalid identifier"), "select={bad}: {hint}");
+    }
+
+    let ok = send(
+        env.app(),
+        get("/test?select=id,s&order=id.asc", &env.bearer()),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn order_direction_and_nulls_are_whitelisted() {
+    let env = test_table_env();
+    let auth = env.bearer();
+
+    let ok = send(
+        env.app(),
+        get("/test?select=id&order=id.desc.nullsfirst", &auth),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = body_json(ok.into_body()).await;
+    assert_eq!(body, serde_json::json!([{"id": 3}, {"id": 2}, {"id": 1}]));
+
+    for bad in [
+        "id.FOO",
+        "id.desc--",
+        "id.desc(drop",
+        "id.asc.bogus",
+        "id.asc.desc",
+    ] {
+        let hint = bad_request_hint(&env, &format!("/test?order={bad}")).await;
+        assert!(
+            hint.contains("invalid order direction") || hint.contains("invalid order nulls"),
+            "order={bad}: {hint}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn query_params_are_url_decoded() {
+    let env = test_table_env();
+    let auth = env.bearer();
+
+    let resp = send(env.app(), get("/test?select=s%2Cid&order=id.asc", &auth)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(
+        body,
+        serde_json::json!([
+            {"s": "a", "id": 1},
+            {"s": "b", "id": 2},
+            {"s": "c", "id": 3},
+        ])
+    );
+}
+
+#[tokio::test]
+async fn empty_query_param_values_are_ignored() {
+    let env = test_table_env();
+    let auth = env.bearer();
+
+    let all = body_json(
+        send(env.app(), get("/test?select=id&id=", &auth))
+            .await
+            .into_body(),
+    )
+    .await;
+    assert_eq!(all, serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}]));
+
+    let all = body_json(
+        send(env.app(), get("/test?select=id&s=", &auth))
+            .await
+            .into_body(),
+    )
+    .await;
+    assert_eq!(all, serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}]));
+
+    let limited = body_json(
+        send(env.app(), get("/test?select=id&order=id.asc&limit=", &auth))
+            .await
+            .into_body(),
+    )
+    .await;
+    assert_eq!(
+        limited,
+        serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}])
+    );
+
+    let two = body_json(
+        send(
+            env.app(),
+            get("/test?select=id&order=id.asc&limit=2&offset=", &auth),
+        )
+        .await
+        .into_body(),
+    )
+    .await;
+    assert_eq!(two, serde_json::json!([{"id": 1}, {"id": 2}]));
+}
+
+#[tokio::test]
+async fn invalid_limit_offset_range_match_go_error_mapping() {
+    let env = test_table_env();
+    let auth = env.bearer();
+
+    let resp = send(env.app(), get("/test?limit=abc", &auth)).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(
+        body["message"],
+        "strconv.ParseInt: parsing \"abc\": invalid syntax"
+    );
+    assert!(body.get("hint").is_none());
+
+    let resp = send(env.app(), get("/test?limit=1&offset=xyz", &auth)).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let ranged = |range: &str| {
+        Request::builder()
+            .uri("/test")
+            .header("Authorization", &auth)
+            .header("Range", range)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let resp = send(env.app(), ranged("x-5")).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(
+        body["message"],
+        "strconv.ParseInt: parsing \"x\": invalid syntax"
+    );
+
+    // Go panics on a dash-less Range header; we return a plain 500 instead.
+    let resp = send(env.app(), ranged("5")).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn negative_limit_content_range_is_unbound() {
+    let env = make_env(
+        &["test"],
+        "CREATE TABLE test (id INTEGER); INSERT INTO test (id) VALUES (1),(2),(3);",
+    );
+    let auth = env.bearer();
+
+    let resp = send(
+        env.app(),
+        Request::builder()
+            .uri("/test?limit=-1")
+            .header("Authorization", &auth)
+            .header("Prefer", "count=exact")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-/3");
+}
+
+#[tokio::test]
+async fn blob_columns_serialize_as_base64() {
+    let env = make_env(
+        &["blobs"],
+        "CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB);
+         INSERT INTO blobs (id, data) VALUES (1, X'DEADBEEF'), (2, NULL), (3, X'61');",
+    );
+    let resp = send(
+        env.app(),
+        get("/blobs?select=id,data&order=id.asc", &env.bearer()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(
+        body,
+        serde_json::json!([
+            {"id": 1, "data": "3q2+7w=="},
+            {"id": 2, "data": null},
+            {"id": 3, "data": "YQ=="},
+        ])
+    );
+}
+
+async fn internal_error_message(env: &TestEnv, uri: &str) -> String {
+    let resp = send(env.app(), get(uri, &env.bearer())).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+    let body = body_json(resp.into_body()).await;
+    body["message"]
+        .as_str()
+        .expect("message present")
+        .to_string()
+}
+
+#[tokio::test]
+async fn go_edge_case_semantics() {
+    let env = test_table_env();
+    let auth = env.bearer();
+
+    // Empty-but-present select/order values mean "no preference" (Go 200).
+    for uri in ["/test?select=", "/test?order="] {
+        let resp = send(env.app(), get(uri, &auth)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    }
+
+    // Empty parts pass through and SQLite surfaces a syntax error (Go 500).
+    for uri in [
+        "/test?select=,",
+        "/test?select=%20",
+        "/test?select=id,,s",
+        "/test?order=,",
+    ] {
+        let msg = internal_error_message(&env, uri).await;
+        assert!(msg.contains("syntax error"), "{uri}: {msg}");
+    }
+
+    // An empty direction slot compiles to plain column ordering (Go 200).
+    let resp = send(env.app(), get("/test?select=id&order=id.", &auth)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Go's Query().Get matches names exactly: uppercase params are ignored.
+    let all = body_json(
+        send(env.app(), get("/test?select=id&LIMIT=abc", &auth))
+            .await
+            .into_body(),
+    )
+    .await;
+    assert_eq!(all, serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}]));
+
+    // Invalid percent escapes / ';' keys drop the pair, like net/url ParseQuery.
+    let all = body_json(
+        send(env.app(), get("/test?select=id&limit=%", &auth))
+            .await
+            .into_body(),
+    )
+    .await;
+    assert_eq!(all, serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}]));
+
+    let filtered = body_json(
+        send(env.app(), get("/test?select=id&id=eq.1&x=a;b", &auth))
+            .await
+            .into_body(),
+    )
+    .await;
+    assert_eq!(filtered, serde_json::json!([{"id": 1}]));
+}
+
+#[tokio::test]
+async fn strconv_sign_and_overflow_message_parity() {
+    let env = test_table_env();
+    assert_eq!(
+        internal_error_message(&env, "/test?limit=-").await,
+        "strconv.ParseInt: parsing \"-\": invalid syntax"
+    );
+    assert_eq!(
+        internal_error_message(&env, "/test?limit=%2B99999999999999999999").await,
+        "strconv.ParseInt: parsing \"+99999999999999999999\": value out of range"
+    );
+}
+
+#[tokio::test]
+async fn range_and_content_range_wrap_like_go() {
+    let env = make_env(
+        &["test"],
+        "CREATE TABLE test (id INTEGER); INSERT INTO test (id) VALUES (1),(2),(3);",
+    );
+    let auth = env.bearer();
+    let req = |range: &str, uri: &str| {
+        Request::builder()
+            .uri(uri)
+            .header("Authorization", &auth)
+            .header("Range", range)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // limit wraps to i64::MIN -> negative limit -> unbounded rows.
+    let resp = send(
+        env.app(),
+        req("0-9223372036854775807", "/test?order=id.asc"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-/*");
+    let rows = body_json(resp.into_body()).await;
+    assert_eq!(rows, serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}]));
+
+    // Content-Range end wraps like Go's int64 arithmetic.
+    let resp = send(
+        env.app(),
+        Request::builder()
+            .uri("/test?order=id.asc")
+            .header("Authorization", &auth)
+            .header("Range", "9223372036854775806-9223372036854775807")
+            .header("Prefer", "count=exact")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers().get("Content-Range").unwrap(),
+        "9223372036854775806-9223372036854775807/3"
+    );
+}
+
+#[tokio::test]
+async fn empty_range_header_falls_through_to_query_params() {
+    let env = test_table_env();
+    let resp = send(
+        env.app(),
+        Request::builder()
+            .uri("/test?select=id&order=id.asc&limit=2")
+            .header("Authorization", env.bearer())
+            .header("Range", "")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rows = body_json(resp.into_body()).await;
+    assert_eq!(rows, serde_json::json!([{"id": 1}, {"id": 2}]));
+}
+
+#[tokio::test]
+async fn malformed_json_payload_is_unsupported_media_type() {
+    let env = books_env(&["books"]);
+    let auth = env.bearer();
+    let patch = |body: &str| {
+        Request::builder()
+            .method("PATCH")
+            .uri("/books?id=eq.1")
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    for body in ["{not json", "[1,2]", "", "5"] {
+        let resp = send(env.app(), patch(body)).await;
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+    }
 }

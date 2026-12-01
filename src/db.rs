@@ -1,6 +1,6 @@
 use crate::error::{AppResult, ServerError};
 use crate::query::CompiledQuery;
-use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as SqlValue};
 use serde_json::{Map, Number, Value as JsonValue};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -37,15 +37,16 @@ impl Db {
 
     pub fn execute(&self, compiled: &CompiledQuery) -> AppResult<usize> {
         let conn = self.lock()?;
-        conn.execute(&compiled.sql, params_from_iter(compiled.params.iter().cloned()))
-            .map_err(ServerError::internal)
+        conn.execute(
+            &compiled.sql,
+            params_from_iter(compiled.params.iter().cloned()),
+        )
+        .map_err(ServerError::internal)
     }
 
     pub fn query_maps(&self, compiled: &CompiledQuery) -> AppResult<Vec<Map<String, JsonValue>>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare(&compiled.sql)
-            .map_err(ServerError::internal)?;
+        let mut stmt = conn.prepare(&compiled.sql).map_err(ServerError::internal)?;
         let column_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
 
         let mut rows = stmt
@@ -66,9 +67,7 @@ impl Db {
 
     pub fn query_count(&self, compiled: &CompiledQuery) -> AppResult<i64> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare(&compiled.sql)
-            .map_err(ServerError::internal)?;
+        let mut stmt = conn.prepare(&compiled.sql).map_err(ServerError::internal)?;
         stmt.query_row(params_from_iter(compiled.params.iter().cloned()), |row| {
             row.get(0)
         })
@@ -92,19 +91,45 @@ fn sql_to_json(value: SqlValue) -> JsonValue {
             .map(JsonValue::Number)
             .unwrap_or(JsonValue::Null),
         SqlValue::Text(v) => JsonValue::String(v),
-        SqlValue::Blob(v) => JsonValue::String(format!("\\x{}", hex::encode_bytes(&v))),
+        // Go serializes []byte as a base64 string via encoding/json.
+        SqlValue::Blob(v) => JsonValue::String(encode_blob_base64(&v)),
     }
 }
 
-/// Tiny local hex helper so we avoid an extra dependency for blob encoding.
-mod hex {
-    pub fn encode_bytes(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for b in bytes {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0xf) as usize] as char);
-        }
-        out
+pub(crate) fn encode_blob_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_blob_base64;
+
+    #[test]
+    fn blob_base64_matches_go_json_encoding() {
+        assert_eq!(encode_blob_base64(&[0xde, 0xad, 0xbe, 0xef]), "3q2+7w==");
+        assert_eq!(encode_blob_base64(b"a"), "YQ==");
+        assert_eq!(encode_blob_base64(b"ab"), "YWI=");
+        assert_eq!(encode_blob_base64(b"abc"), "YWJj");
+        assert_eq!(encode_blob_base64(b""), "");
     }
 }
