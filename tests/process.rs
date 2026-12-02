@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sqlite-rest");
+const BIN: &str = env!("CARGO_BIN_EXE_sqlite_rest_rs");
 
 struct Server {
     child: Child,
@@ -291,4 +291,16 @@ fn empty_token_file_is_refused_at_startup() {
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("--auth-token-file"), "{err}");
     assert!(err.contains("is empty"), "{err}");
+}
+
+/// The binary reports its own name and the crate version from Cargo.toml.
+#[test]
+fn binary_reports_its_own_version() {
+    let output = Command::new(BIN).arg("--version").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.trim(),
+        format!("sqlite_rest_rs {}", env!("CARGO_PKG_VERSION"))
+    );
 }

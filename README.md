@@ -1,6 +1,6 @@
-# sqlite-rest (Rust)
+# sqlite_rest_rs
 
-PostgREST-shaped HTTP API over SQLite, in a single Rust binary (`sqlite-rest serve`). It began as a rewrite of [sqlite-rest](https://github.com/b4fun/sqlite-rest) and keeps its request shapes, status codes and error JSON `{message, code?, hint?}`; see [Intentional differences from Go](#intentional-differences-from-go).
+PostgREST-shaped HTTP API over SQLite, in a single Rust binary (`sqlite_rest_rs serve`; `sqlite_rest_rs --version` prints its version). It began as a rewrite of [sqlite-rest](https://github.com/b4fun/sqlite-rest) and keeps its request shapes, status codes and error JSON `{message, code?, hint?}`; see [Intentional differences from Go](#intentional-differences-from-go).
 
 ## Quick start
 

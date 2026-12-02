@@ -5,7 +5,8 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "sqlite-rest",
+    name = "sqlite_rest_rs",
+    version,
     about = "Serve a RESTful API from a SQLite database"
 )]
 struct Cli {
