@@ -55,6 +55,10 @@ Requests carry `Authorization: Bearer <jwt>`, signed (HS256, HS384 or HS512)
 with the secret in the token file. The file's raw bytes are the key — create it
 without a trailing newline (`printf 'topsecret' > test.token`).
 
+An empty token file is refused at startup: an empty secret would let anyone
+mint tokens. A missing one is only warned about — it may be provisioned after
+start — and requests fail with `500` until it exists.
+
 Validation is deliberately permissive about *which* claims a token carries and
 strict about the ones it does carry:
 
@@ -190,7 +194,7 @@ the `expect to specifiy` typo — is matched to the Go server.
 
 ```bash
 cargo test          # full suite; green is the success gate
-cargo fmt && cargo clippy --all-targets
+cargo fmt --check && cargo clippy --all-targets -- -D warnings
 ```
 
 ## License

@@ -1,6 +1,8 @@
 use crate::error::{AppResult, ServerError};
 use crate::query::CompiledQuery;
-use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as SqlValue};
+use rusqlite::{
+    Connection, Error as SqliteError, OptionalExtension, params_from_iter, types::Value as SqlValue,
+};
 use serde_json::{Map, Number, Value as JsonValue};
 use std::sync::{Mutex, MutexGuard};
 
@@ -37,6 +39,7 @@ impl Db {
              PRAGMA busy_timeout = 5000;",
         )
         .map_err(ServerError::internal)?;
+        require_strict_identifiers(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -54,19 +57,17 @@ impl Db {
             &compiled.sql,
             params_from_iter(compiled.params.iter().cloned()),
         )
-        .map_err(|err| db_error(err, &compiled.sql))
+        .map_err(db_error)
     }
 
     pub fn query_maps(&self, compiled: &CompiledQuery) -> AppResult<Vec<Map<String, JsonValue>>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare(&compiled.sql)
-            .map_err(|err| db_error(err, &compiled.sql))?;
+        let mut stmt = conn.prepare(&compiled.sql).map_err(db_error)?;
         let column_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
 
         let mut rows = stmt
             .query(params_from_iter(compiled.params.iter().cloned()))
-            .map_err(|err| db_error(err, &compiled.sql))?;
+            .map_err(db_error)?;
 
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(ServerError::internal)? {
@@ -82,14 +83,12 @@ impl Db {
 
     pub fn query_count(&self, compiled: &CompiledQuery) -> AppResult<i64> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare(&compiled.sql)
-            .map_err(|err| db_error(err, &compiled.sql))?;
+        let mut stmt = conn.prepare(&compiled.sql).map_err(db_error)?;
         stmt.query_row(params_from_iter(compiled.params.iter().cloned()), |row| {
             row.get(0)
         })
         .optional()
-        .map_err(|err| db_error(err, &compiled.sql))?
+        .map_err(db_error)?
         .ok_or_else(|| ServerError::internal("count query returned no rows"))
     }
 
@@ -121,24 +120,41 @@ fn validate_db_target(target: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// rusqlite reports statement-preparation failures as
-/// `"<sqlite message> in <statement> at offset <n>"`. Clients get the message
-/// only: the statement can be megabytes long and describes the schema.
-fn sqlite_message(err: rusqlite::Error, sql: &str) -> String {
-    let text = err.to_string();
-    let suffix = format!(" in {sql} at offset ");
-    match text.rsplit_once(&suffix) {
-        Some((message, offset))
-            if !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            message.to_string()
-        }
-        _ => text,
+/// SQLite's own message for a failed statement. rusqlite reports
+/// statement-preparation failures as `"<message> in <statement> at offset
+/// <n>"`; the statement can be megabytes long and describes the schema, so
+/// only the message is passed on.
+fn sqlite_message(err: &SqliteError) -> String {
+    match err {
+        SqliteError::SqlInputError { msg, .. } => msg.clone(),
+        other => other.to_string(),
     }
 }
 
-fn db_error(err: rusqlite::Error, sql: &str) -> ServerError {
-    ServerError::internal(sqlite_message(err, sql))
+fn db_error(err: SqliteError) -> ServerError {
+    ServerError::internal(sqlite_message(&err))
+}
+
+/// Every identifier this server emits is double-quoted. With SQLite's
+/// "double-quoted string" fallback in effect, a quoted name that matches no
+/// column becomes a string literal, so a filter on a typo quietly matches
+/// nothing. The bundled build turns the fallback off (`.cargo/config.toml`);
+/// verify that here, since a library consumer or a system SQLite may not.
+fn require_strict_identifiers(conn: &Connection) -> AppResult<()> {
+    const PROBE: &str = r#"select "__sqlite_rest_probe__" where 0"#;
+    match conn.prepare(PROBE) {
+        Err(ref err) if sqlite_message(err).contains("no such column") => Ok(()),
+        Err(err) => {
+            let message = sqlite_message(&err);
+            Err(ServerError::internal(format!(
+                "checking SQLite configuration: {message}"
+            )))
+        }
+        Ok(_) => Err(ServerError::internal(
+            "SQLite was built with the double-quoted-string fallback (SQLITE_DQS); \
+             build it with SQLITE_DQS=0 so that unknown columns are errors",
+        )),
+    }
 }
 
 fn sql_to_json(value: SqlValue) -> JsonValue {
@@ -199,21 +215,41 @@ mod tests {
 
         // rusqlite's text for this is
         // `no such column: desc in select * from books order by  desc at offset 31`.
-        let sql = "select * from books order by  desc";
-        let err = conn.prepare(sql).unwrap_err();
-        assert_eq!(sqlite_message(err, sql), "no such column: desc");
+        let err = conn
+            .prepare("select * from books order by  desc")
+            .unwrap_err();
+        assert_eq!(sqlite_message(&err), "no such column: desc");
 
         // The statement itself can be huge; the message must not echo it.
-        let sql = format!("insert into t values ({}?)", "?, ".repeat(40_000));
-        let err = conn.prepare(&sql).unwrap_err();
-        assert_eq!(sqlite_message(err, &sql), "too many SQL variables");
+        let err = conn
+            .prepare(&format!("insert into t values ({}?)", "?, ".repeat(40_000)))
+            .unwrap_err();
+        assert_eq!(sqlite_message(&err), "too many SQL variables");
     }
 
     #[test]
     fn non_sqlite_errors_keep_their_text() {
-        let err = rusqlite::Error::InvalidQuery;
+        let err = SqliteError::InvalidQuery;
         let text = err.to_string();
-        assert_eq!(sqlite_message(err, "select 1"), text);
+        assert_eq!(sqlite_message(&err), text);
+    }
+
+    #[test]
+    fn bundled_sqlite_rejects_unknown_quoted_names() {
+        let db = Db::open_in_memory().unwrap();
+        // `Db`'s connection lives behind a non-reentrant mutex: release this
+        // guard before calling any `Db` method, or `execute_sql` below waits on
+        // a lock this thread already holds.
+        {
+            let conn = db.lock().unwrap();
+            require_strict_identifiers(&conn).unwrap();
+        }
+
+        // A quoted name that matches nothing is an error, not a string literal.
+        let err = db
+            .execute_sql(r#"insert into "__sqlite_rest_probe__" default values"#)
+            .unwrap_err();
+        assert!(err.message.contains("no such table"), "{}", err.message);
     }
 
     #[test]

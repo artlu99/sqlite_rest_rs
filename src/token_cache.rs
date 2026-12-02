@@ -29,8 +29,11 @@ impl TokenFileCache {
     }
 
     pub fn read(&self) -> AppResult<Vec<u8>> {
+        // A token file that cannot be read is a server fault, not a bad
+        // request: report it as such so clients get a 500 and monitoring sees
+        // it, instead of a 401 that looks like bad credentials.
         let meta = fs::metadata(&self.path).map_err(|err| {
-            ServerError::unauthorized(format!("failed to stat auth token file: {err}"))
+            ServerError::internal(format!("failed to stat auth token file: {err}"))
         })?;
         let mod_time = meta.modified().ok();
 
@@ -45,7 +48,7 @@ impl TokenFileCache {
         }
 
         let content = fs::read(&self.path).map_err(|err| {
-            ServerError::unauthorized(format!("failed to read auth token file: {err}"))
+            ServerError::internal(format!("failed to read auth token file: {err}"))
         })?;
 
         let mut guard = self

@@ -3,7 +3,7 @@ mod common;
 use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode};
 use common::*;
-use std::time::Duration;
+use jsonwebtoken::Algorithm;
 
 #[tokio::test]
 async fn missing_authorization_is_401() {
@@ -51,8 +51,7 @@ async fn token_file_reload_on_mtime_change() {
     let ok = send(env.app(), get("/books", &env.bearer())).await;
     assert_eq!(ok.status(), StatusCode::OK);
 
-    // Ensure mtime changes on typical filesystems.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // `rewrite_secret` advances the mtime, so the cache notices immediately.
     env.rewrite_secret(b"rotated-secret");
 
     let stale = send(env.app(), get("/books", &env.bearer())).await;
@@ -181,4 +180,49 @@ async fn rejection_hints_are_short_and_stable() {
         }
         assert!(hint.len() < 60, "{auth}: {hint}");
     }
+}
+
+#[tokio::test]
+async fn all_hmac_algorithms_are_accepted() {
+    let env = books_env(&["books"]);
+    let claims = serde_json::json!({"sub": "u1"});
+    for algorithm in [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
+        let auth = format!("Bearer {}", env.mint_with(algorithm, &claims));
+        let resp = send(env.app(), get("/books", &auth)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{algorithm:?}");
+    }
+}
+
+/// An empty token file is an empty HMAC key: a token minted with it needs no
+/// knowledge of any secret. The server fails closed instead of accepting it.
+#[tokio::test]
+async fn empty_token_file_fails_closed() {
+    let env = books_env(&["books"]);
+    env.rewrite_secret(b"");
+
+    let forged = env.mint_token_for_secret(b"");
+    let resp = send(env.app(), get("/books", &format!("Bearer {forged}"))).await;
+    let status = resp.status();
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["message"], "auth token file is empty");
+}
+
+/// A token file that cannot be read is the server's fault, not the client's.
+#[tokio::test]
+async fn missing_token_file_is_a_server_fault() {
+    let env = books_env(&["books"]);
+    std::fs::remove_file(env.token_file.path()).unwrap();
+
+    let resp = send(env.app(), get("/books", &env.bearer())).await;
+    let status = resp.status();
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("failed to stat auth token file"),
+        "{body}"
+    );
 }

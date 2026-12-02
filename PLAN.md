@@ -217,6 +217,10 @@ rather than one hand-picked case.
 - [x] Request body limit is explicit (100 MiB, was axum's 2 MiB default); `415` is judged before the body is read; `413` uses the JSON error shape ([`src/routes.rs`](src/routes.rs) `JsonPayload`, `MAX_BODY_BYTES`)
 - [x] Foreign keys documented as enforced, proven on every write path (README "Foreign keys", [`tests/matrix.rs`](tests/matrix.rs)); `Db::open` and its PRAGMAs are now exercised by tests (file-based opens; in-memory DBs apply the same PRAGMAs)
 - [x] README rewritten standalone-first: Authentication, Foreign keys, Limits and safety; "Intentional differences" corrected (stale `select=` note removed; FK, `gte`/`lte`, body cap, `HEAD`, error content-type added)
+- [x] Review round on the above: `500` messages now take rusqlite's `SqlInputError.msg` directly — the text-based strip missed the `at offset -1` form and would have echoed the statement there ([`src/db.rs`](src/db.rs) `sqlite_message`; `modern_sqlite` feature made explicit)
+- [x] Review round: the no-DQS guarantee is verified at connection time ([`src/db.rs`](src/db.rs) `require_strict_identifiers`), because `.cargo/config.toml` does not follow the crate into a library consumer's workspace or a system-SQLite build
+- [x] Review round: an empty token file is an empty HMAC key — a token minted with it needed no secret and was accepted (verified). Now refused at startup, refused per request if truncated while running, and token-file read failures are a `500` server fault rather than a `401` ([`src/routes.rs`](src/routes.rs) `check_token_file`, [`src/auth.rs`](src/auth.rs), [`src/token_cache.rs`](src/token_cache.rs))
+- [x] Review round: HS384/HS512 acceptance pinned in-process ([`tests/auth.rs`](tests/auth.rs)); README dev commands match CI (`-D warnings`)
 
 ---
 

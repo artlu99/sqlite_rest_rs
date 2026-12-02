@@ -18,7 +18,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router, middleware};
 use serde_json::{Map, Value as JsonValue};
+use std::fs;
 use std::net::SocketAddr;
+use std::path::Path as FsPath;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
@@ -51,6 +53,12 @@ pub fn build_app(config: ServeConfig) -> AppResult<App> {
         tracing::warn!(
             "--auth-disabled: every request is unauthenticated; the allowlist is the only access control"
         );
+    } else {
+        check_token_file(
+            config
+                .auth_token_file()
+                .expect("auth enabled means a token file is configured"),
+        )?;
     }
     let db = Db::open(&config.db_dsn)?;
     let state = Arc::new(AppState {
@@ -68,6 +76,30 @@ pub fn build_app(config: ServeConfig) -> AppResult<App> {
 
 pub fn build_test_app(state: Arc<AppState>) -> Router {
     api_router(state)
+}
+
+/// Fail fast on a token file that would make authentication meaningless. A
+/// missing file is only warned about: it may be provisioned after start, and
+/// requests fail with 500 until it is.
+fn check_token_file(path: &FsPath) -> AppResult<()> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.len() == 0 => Err(ServerError::internal(format!(
+            "--auth-token-file {} is empty: an empty secret lets anyone mint tokens",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(
+                path = %path.display(),
+                "--auth-token-file does not exist; every request fails with 500 until it does"
+            );
+            Ok(())
+        }
+        Err(err) => Err(ServerError::internal(format!(
+            "--auth-token-file {}: {err}",
+            path.display()
+        ))),
+    }
 }
 
 /// Largest request body accepted on the write routes. A memory guard rather

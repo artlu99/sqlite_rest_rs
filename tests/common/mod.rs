@@ -46,8 +46,14 @@ impl TestEnv {
 
     /// HS256 token with arbitrary claims, signed with the env's secret.
     pub fn mint(&self, claims: &serde_json::Value) -> String {
+        self.mint_with(Algorithm::HS256, claims)
+    }
+
+    /// Token with arbitrary claims under any HMAC algorithm, signed with the
+    /// env's secret.
+    pub fn mint_with(&self, algorithm: Algorithm, claims: &serde_json::Value) -> String {
         encode(
-            &Header::new(Algorithm::HS256),
+            &Header::new(algorithm),
             claims,
             &EncodingKey::from_secret(b"topsecret"),
         )
@@ -56,6 +62,16 @@ impl TestEnv {
 
     pub fn rewrite_secret(&self, secret: &[u8]) {
         std::fs::write(self.token_file.path(), secret).unwrap();
+        // The token cache reloads whenever the file's mtime differs from the
+        // one it cached. Advance the timestamp explicitly instead of sleeping
+        // past a filesystem's (possibly whole-second) resolution.
+        let file = std::fs::File::options()
+            .write(true)
+            .open(self.token_file.path())
+            .unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        file.set_modified(modified + std::time::Duration::from_secs(1))
+            .unwrap();
     }
 }
 

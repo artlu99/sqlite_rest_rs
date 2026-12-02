@@ -41,6 +41,12 @@ pub async fn require_jwt(
     }
 
     let secret = state.token_cache.read()?;
+    // An empty secret is an empty HMAC key: anyone could mint tokens. Startup
+    // refuses an empty token file; this covers a file truncated while running.
+    if secret.is_empty() {
+        tracing::error!("auth token file is empty; refusing requests");
+        return Err(ServerError::internal("auth token file is empty"));
+    }
 
     let mut validation = Validation::new(Algorithm::HS256);
     validation.algorithms = vec![Algorithm::HS256, Algorithm::HS384, Algorithm::HS512];

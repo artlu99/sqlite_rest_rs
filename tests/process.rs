@@ -231,3 +231,31 @@ fn read_only_uri_starts_and_serves_reads_only() {
     let status = request(server.port, "POST", "/test", &token, r#"{"id":2}"#);
     assert!(status.starts_with("HTTP/1.1 500"), "{status}");
 }
+
+/// An empty token file would make every token forgeable; refuse to start.
+#[test]
+fn empty_token_file_is_refused_at_startup() {
+    let (_dir, _token, token_file) = credentials();
+    std::fs::write(&token_file, b"").unwrap();
+
+    let output = Command::new(BIN)
+        .args([
+            "serve",
+            "--db-dsn",
+            "unused.db",
+            "--auth-token-file",
+            token_file.to_str().unwrap(),
+            "--security-allow-table",
+            "test",
+            "--http-addr",
+            "127.0.0.1:0",
+        ])
+        .current_dir(tempfile::tempdir().unwrap().path())
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("--auth-token-file"), "{err}");
+    assert!(err.contains("is empty"), "{err}");
+}
