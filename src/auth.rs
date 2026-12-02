@@ -6,21 +6,19 @@ use axum::response::Response;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::Deserialize;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Deserialize)]
 struct Claims {
+    // Present for documentation; validation of `exp` is the library's job.
+    #[allow(dead_code)]
     exp: Option<i64>,
 }
 
-/// Tolerance when checking `exp`/`nbf`, for clock skew between issuer and server.
-pub const JWT_LEEWAY_SECONDS: u64 = 60;
-
-/// Maximum lifetime of an accepted token: one year. Tokens without an `exp`
-/// claim are rejected; tokens expiring further out than this are also rejected,
-/// so a stolen token cannot grant indefinite access.
-pub const MAX_TOKEN_LIFETIME_SECONDS: i64 = 365 * 24 * 60 * 60;
-
+/// Contract parity with the Go implementation: a `golang-jwt/v5` parser built
+/// with `WithValidMethods` only. No claim is required — static tokens carrying
+/// only `sub` are accepted — `exp`/`nbf` are validated when present with zero
+/// leeway, and `aud`/`iss`/`sub`/`iat` are never compared against expected
+/// values.
 pub async fn require_jwt(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     req: Request,
@@ -58,33 +56,19 @@ pub async fn require_jwt(
 
     let mut validation = Validation::new(Algorithm::HS256);
     validation.algorithms = vec![Algorithm::HS256, Algorithm::HS384, Algorithm::HS512];
-    // We check `exp` manually below (required + one-year cap); `nbf` is
-    // honoured by the library. Both get a little slack for clock skew.
+    // Mirror jwt/v5's zero-value validator: `exp` and `nbf` are optional but
+    // checked when present, leeway is zero (an expired token is rejected
+    // immediately), and no audience/issuer/subject is expected.
     validation.required_spec_claims.clear();
     validation.validate_exp = true;
     validation.validate_nbf = true;
-    validation.leeway = JWT_LEEWAY_SECONDS;
-    // No audience is configured, so none is required: jsonwebtoken otherwise
-    // rejects every token that carries an `aud` claim (IdP-issued tokens do).
+    validation.leeway = 0;
+    // jsonwebtoken's default rejects every token carrying an `aud` claim
+    // (IdP-issued tokens do); Go never compares the audience.
     validation.validate_aud = false;
 
-    let token_data = decode::<Claims>(token, &DecodingKey::from_secret(&secret), &validation)
+    decode::<Claims>(token, &DecodingKey::from_secret(&secret), &validation)
         .map_err(|err| ServerError::unauthorized(jwt_error_hint(&err)))?;
-
-    // A token without `exp` never expires — reject it. A token expiring more
-    // than a year out is also refused, so a stolen token has a bounded life.
-    let Some(exp) = token_data.claims.exp else {
-        return Err(ServerError::unauthorized("token is missing exp claim"));
-    };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    if exp > now.saturating_add(MAX_TOKEN_LIFETIME_SECONDS) {
-        return Err(ServerError::unauthorized(
-            "token expiry exceeds the one-year maximum",
-        ));
-    }
 
     Ok(next.run(req).await)
 }

@@ -64,18 +64,19 @@ are deliberate: an exposed secret lets any local user mint tokens.
 
 ### Token validity policy
 
-> **⚠ Every token must carry an `exp` claim, and it must be no more than one
-> year in the future. Tokens without `exp`, or expiring further out than one
-> year, are rejected with `401`.** This bounds the damage of a stolen token and
-> forces an annual rotation cadence. Treat token rotation as a mandatory
-> operational duty: re-issue every token at least once a year, and revoke the
-> old secret by rewriting the token file (it is hot-reloaded on mtime change).
+Token validation matches the Go implementation exactly (a `golang-jwt/v5`
+parser created with `WithValidMethods` only):
 
-- `exp` is **required**; `nbf` is honoured when present. Both get 60 seconds of
-  leeway for clock skew. Expired or not-yet-valid tokens get `401`.
-- `aud`, `iss` and `sub` are not compared against anything (no expected values
-  are configured), so tokens issued by an identity provider are accepted as long
-  as the signature and validity window check out.
+- No claim is required — a static token carrying only `sub` is accepted.
+- `exp` and `nbf` are honoured when present: an expired or not-yet-valid token
+  gets `401`. There is **no leeway** for clock skew; an expiry in the past is
+  rejected immediately, like Go.
+- `exp` has no maximum lifetime, and `aud`, `iss`, `sub` and `iat` are never
+  compared against expected values.
+
+Rotation remains good operational hygiene: rewrite the token file to revoke
+the old secret (it is hot-reloaded on mtime change), and prefer shorter `exp`
+windows for machine tokens.
 
 ## TLS and network exposure
 
@@ -185,6 +186,15 @@ Empty JSON payloads (`[]`, `[{}]`) answer `400` hint `no columns to insert`, lik
 This server started as a rewrite of [b4fun/sqlite-rest](https://github.com/b4fun/sqlite-rest)
 and keeps its request shapes. Where it differs on purpose:
 
+- **`Server` names our binary**: every response carries
+  `Server: sqlite_rest_rs/<version>` (success and error, like Go), instead of
+  Go's `sqlite-rest/<version> ...`. Same header behaviour, different value —
+  so logs and traces show which implementation served a request.
+- **Every response declares `Content-Type: application/json`** — success and
+  error, with a body or empty (201/202 empty mutation responses, 405s). Go
+  labels its JSON error bodies `text/plain; charset=utf-8` and omits the
+  header on empty bodies. Remote consumers' SDKs gate JSON decoding on the
+  header, so every response here names its media type.
 - **`Prefer: return=representation` is honored** on POST/PATCH/PUT/DELETE via
   SQLite `RETURNING`; Go ignores it. `Prefer` is parsed strictly on all routes:
   unknown `count=`/`resolution=` values answer `400` everywhere, not just on

@@ -196,7 +196,8 @@ Success gate: `cargo test` covers the behaviors above; no ignored failing parity
 
 - [x] CI workflow (`.github/workflows/ci.yml`: fmt --check, clippy --all-targets -- -D warnings, cargo test)
 - [x] `cargo fmt` / `clippy` clean
-- [x] `Server` header: `sqlite-rest/<crate version>` (Go sends `sqlite-rest/<version> ...` via its build info); set on success *and* error responses like Go ([`src/routes.rs`](src/routes.rs), [`src/error.rs`](src/error.rs))
+- [x] `Server` header: `sqlite_rest_rs/<crate version>`, set on success *and* error responses like Go — but the value names our binary, deliberately not Go's `sqlite-rest/<version>`, so operators can tell which implementation answered ([`src/routes.rs`](src/routes.rs), [`src/error.rs`](src/error.rs))
+- [x] Every response declares `Content-Type: application/json`, including empty bodies (201/202/200 without `return=representation`) and 405s via `method_not_allowed_fallback` (registered before the `route_layer`s so auth/allowlist still wrap it); Go omits the header on empty bodies and labels JSON errors `text/plain` — intentional divergence, remote consumers gate JSON decoding on the header ([`src/routes.rs`](src/routes.rs), [`tests/smoke.rs`](tests/smoke.rs) `every_response_declares_content_type`)
 - [x] `LICENSE` (MIT) — matches the `license = "MIT"` in [`Cargo.toml`](Cargo.toml)
 
 ---
@@ -210,7 +211,7 @@ binary. Each fix below is pinned by a generated matrix or a process-level test
 rather than one hand-picked case.
 
 - [x] Filter parser no longer aborts the process on deeply nested input (stack overflow at ~3 000 levels): nesting capped at 200 → `400 query nesting is too deep` ([`src/query/filter.rs`](src/query/filter.rs) `MAX_FILTER_NESTING`); depth ladder in [`tests/matrix.rs`](tests/matrix.rs), real-binary survival test in [`tests/process.rs`](tests/process.rs)
-- [x] JWT: tokens carrying `aud` were rejected by a library default — fixed. `exp`/`nbf` are honoured when present (60 s leeway), no claim is required. 401 hints are short and library-neutral ([`src/auth.rs`](src/auth.rs); claims matrix in [`tests/matrix.rs`](tests/matrix.rs), hints in [`tests/auth.rs`](tests/auth.rs))
+- [x] JWT: tokens carrying `aud` were rejected by a library default — fixed. Validation now matches Go's parser exactly (jwt/v5 zero-value validator): no claim is required (`sub`-only static tokens accepted), `exp`/`nbf` honoured when present with **zero leeway**, no maximum lifetime cap (`JWT_LEEWAY_SECONDS`/`MAX_TOKEN_LIFETIME_SECONDS` removed). 401 hints are short and library-neutral ([`src/auth.rs`](src/auth.rs); claims matrix in [`tests/matrix.rs`](tests/matrix.rs), hints in [`tests/auth.rs`](tests/auth.rs))
 - [x] `--db-dsn` takes a plain path or a SQLite `file:` URI; a go-sqlite3-style DSN or the empty string is refused at startup instead of silently serving a different (empty) database ([`src/db.rs`](src/db.rs) `validate_db_target`; [`tests/process.rs`](tests/process.rs))
 - [x] Unknown columns fail loudly in every slot (filters included): bundled SQLite built with `SQLITE_DQS=0` ([`.cargo/config.toml`](.cargo/config.toml)); 10-slot × malformed/unknown identifier matrix in [`tests/matrix.rs`](tests/matrix.rs)
 - [x] `500` messages carry SQLite's message only, never the compiled statement ([`src/db.rs`](src/db.rs) `sqlite_message`)

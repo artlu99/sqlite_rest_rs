@@ -134,6 +134,9 @@ fn api_router(state: Arc<AppState>, verbose: bool, cors_origins: &[String]) -> R
                 .put(handle_update_single)
                 .delete(handle_delete),
         )
+        // Before the `route_layer`s: they wrap the fallback too, so 405s pass
+        // through auth and the allowlist like every other response.
+        .method_not_allowed_fallback(method_not_allowed)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_allowlisted_table,
@@ -203,10 +206,12 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Go sets `Server` to its ServerVersion ("sqlite-rest/<version> ...") on
-/// every response, success and error alike.
+/// Names the implementation and its version on every response, success and
+/// error alike. The value is our binary's name — deliberately not Go's
+/// `sqlite-rest/<version>` — so operators can tell which server answered
+/// (intentional divergence, see README).
 fn server_header() -> HeaderValue {
-    HeaderValue::from_str(&format!("sqlite-rest/{}", env!("CARGO_PKG_VERSION")))
+    HeaderValue::from_str(&format!("sqlite_rest_rs/{}", env!("CARGO_PKG_VERSION")))
         .expect("server header is valid ASCII")
 }
 
@@ -395,10 +400,28 @@ fn ensure_json_content_type(headers: &HeaderMap) -> AppResult<()> {
     Ok(())
 }
 
+/// Every response — success and error, with or without a body — declares the
+/// API's media type. Remote consumers' SDKs gate JSON decoding on the header;
+/// an empty 201/202/405 without `Content-Type` fails client-side even when
+/// the status is correct. Go omits the header on empty bodies (intentional
+/// divergence, see README).
 fn empty_status(status: StatusCode) -> Response {
     let mut headers = HeaderMap::new();
     security_headers(&mut headers);
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     (status, headers).into_response()
+}
+
+/// Go's mux answers 405 with an empty body when the path matches a table
+/// route but the method is not one of GET/POST/PATCH/PUT/DELETE. Registered
+/// before the `route_layer`s so the auth and allowlist middleware still wrap
+/// it: an unauthenticated request to an unsupported method answers 401, not
+/// 405, matching Go.
+async fn method_not_allowed() -> Response {
+    empty_status(StatusCode::METHOD_NOT_ALLOWED)
 }
 
 fn json_status(status: StatusCode, body: impl serde::Serialize) -> Response {

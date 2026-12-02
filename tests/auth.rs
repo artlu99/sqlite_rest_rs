@@ -94,7 +94,8 @@ async fn auth_disabled_allows_writes() {
     assert_eq!(resp.status(), StatusCode::CREATED);
 }
 
-/// Go's responseHeader() sets `Server` on error responses too.
+/// `Server` is set on error responses too, like Go's responseHeader(); the
+/// value names our binary (`sqlite_rest_rs/<version>`), not Go's product name.
 #[tokio::test]
 async fn server_header_present_on_errors_and_success() {
     let env = books_env(&["books"]);
@@ -102,14 +103,14 @@ async fn server_header_present_on_errors_and_success() {
     let ok = send(env.app(), get("/books", &env.bearer())).await;
     assert_eq!(
         ok.headers().get("Server").unwrap(),
-        HeaderValue::from_str(&format!("sqlite-rest/{}", env!("CARGO_PKG_VERSION"))).unwrap()
+        HeaderValue::from_str(&format!("sqlite_rest_rs/{}", env!("CARGO_PKG_VERSION"))).unwrap()
     );
 
     let err = send(env.app(), get("/books", "Bearer junk")).await;
     assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
         err.headers().get("Server").unwrap(),
-        HeaderValue::from_str(&format!("sqlite-rest/{}", env!("CARGO_PKG_VERSION"))).unwrap()
+        HeaderValue::from_str(&format!("sqlite_rest_rs/{}", env!("CARGO_PKG_VERSION"))).unwrap()
     );
 
     // Every response carries nosniff, success and error alike.
@@ -258,38 +259,55 @@ async fn empty_token_file_fails_closed() {
     assert_eq!(body["message"], "auth token file is empty");
 }
 
-/// A token without `exp` is rejected: unexpiring tokens are a security risk.
+/// A token without `exp` is accepted: static tokens carrying only `sub` are a
+/// supported workflow, matching the Go implementation (jwt/v5 does not require
+/// the claim).
 #[tokio::test]
-async fn token_without_exp_is_rejected() {
+async fn token_without_exp_is_accepted() {
     let env = books_env(&["books"]);
     let auth = format!("Bearer {}", env.mint(&serde_json::json!({"sub": "u1"})));
     let resp = send(env.app(), get("/books", &auth)).await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    let body = body_json(resp.into_body()).await;
-    assert_eq!(body["hint"], "token is missing exp claim");
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
-/// Tokens expiring more than one year out are refused, bounding the lifetime
-/// of a stolen token.
+/// `exp` carries no maximum lifetime: a token expiring years out is accepted,
+/// matching the Go implementation. The claim is still honoured when present.
 #[tokio::test]
-async fn token_expiring_beyond_one_year_is_rejected() {
+async fn token_expiring_beyond_one_year_is_accepted() {
     let env = books_env(&["books"]);
-    let auth = format!(
+    for seconds in [366 * 24 * 3600, 10 * 365 * 24 * 3600] {
+        let auth = format!(
+            "Bearer {}",
+            env.mint(&serde_json::json!({"exp": now_plus(seconds)}))
+        );
+        let resp = send(env.app(), get("/books", &auth)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{seconds}s out");
+    }
+}
+
+/// Zero leeway, like Go's parser: an expired token is rejected immediately and
+/// a not-yet-valid token stays invalid until `nbf` passes.
+#[tokio::test]
+async fn expired_and_early_tokens_are_rejected_without_leeway() {
+    let env = books_env(&["books"]);
+
+    let expired = format!(
         "Bearer {}",
-        env.mint(&serde_json::json!({"exp": now_plus(366 * 24 * 3600)}))
+        env.mint(&serde_json::json!({"exp": now_plus(-120)}))
     );
-    let resp = send(env.app(), get("/books", &auth)).await;
+    let resp = send(env.app(), get("/books", &expired)).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     let body = body_json(resp.into_body()).await;
-    assert_eq!(body["hint"], "token expiry exceeds the one-year maximum");
+    assert_eq!(body["hint"], "token has expired");
 
-    // Just inside the limit is accepted.
-    let auth = format!(
+    let early = format!(
         "Bearer {}",
-        env.mint(&serde_json::json!({"exp": now_plus(364 * 24 * 3600)}))
+        env.mint(&serde_json::json!({"nbf": now_plus(120), "exp": now_plus(3600)}))
     );
-    let resp = send(env.app(), get("/books", &auth)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(env.app(), get("/books", &early)).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(body["hint"], "token is not valid yet");
 }
 
 /// A token file that cannot be read is the server's fault, not the client's.

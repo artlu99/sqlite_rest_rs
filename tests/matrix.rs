@@ -11,7 +11,6 @@ use axum::response::Response;
 use axum::routing::post;
 use common::*;
 use serde_json::{Value, json};
-use sqlite_rest_rs::auth::JWT_LEEWAY_SECONDS;
 use sqlite_rest_rs::db::Db;
 use sqlite_rest_rs::query::{CompiledQuery, MAX_FILTER_NESTING};
 use sqlite_rest_rs::routes::JsonPayload;
@@ -132,11 +131,15 @@ async fn token_claims_matrix() {
             json!({"sub": "u1", "exp": later}),
             StatusCode::OK,
         ),
-        ("no exp", json!({"sub": "u1"}), StatusCode::UNAUTHORIZED),
+        (
+            "no exp (static token)",
+            json!({"sub": "u1"}),
+            StatusCode::OK,
+        ),
         (
             "exp beyond one year",
             json!({"exp": later + 366 * 24 * 3600}),
-            StatusCode::UNAUTHORIZED,
+            StatusCode::OK,
         ),
         (
             "audience",
@@ -160,13 +163,9 @@ async fn token_claims_matrix() {
             StatusCode::OK,
         ),
         ("iat now", json!({"iat": now, "exp": later}), StatusCode::OK),
+        ("expired", json!({"exp": earlier}), StatusCode::UNAUTHORIZED),
         (
-            "expired beyond leeway",
-            json!({"exp": earlier}),
-            StatusCode::UNAUTHORIZED,
-        ),
-        (
-            "not valid yet beyond leeway",
+            "not valid yet",
             json!({"nbf": later, "exp": later}),
             StatusCode::UNAUTHORIZED,
         ),
@@ -184,22 +183,18 @@ async fn token_claims_matrix() {
         let body = body_json(resp.into_body()).await;
         assert_eq!(status, expected, "{name}: {body}");
         match name {
-            "expired beyond leeway" => assert_eq!(body["hint"], "token has expired"),
-            "not valid yet beyond leeway" => assert_eq!(body["hint"], "token is not valid yet"),
-            "no exp" => assert_eq!(body["hint"], "token is missing exp claim"),
-            "exp beyond one year" => {
-                assert_eq!(body["hint"], "token expiry exceeds the one-year maximum")
-            }
+            "expired" => assert_eq!(body["hint"], "token has expired"),
+            "not valid yet" => assert_eq!(body["hint"], "token is not valid yet"),
             _ => {}
         }
     }
 
-    // exp is honoured with slack for clock skew: a token that expired within
-    // the leeway is still accepted.
-    let inside_leeway = json!({"exp": now - JWT_LEEWAY_SECONDS / 2});
-    let auth = format!("Bearer {}", env.mint(&inside_leeway));
+    // Zero leeway, like Go's parser: an expiry in the past is rejected no
+    // matter how recent — clock skew is not tolerated.
+    let just_expired = json!({"exp": now - 120});
+    let auth = format!("Bearer {}", env.mint(&just_expired));
     let resp = send(env.app(), get("/test?select=id", &auth)).await;
-    assert_eq!(resp.status(), StatusCode::OK, "within leeway");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "no leeway");
 }
 
 // ---------------------------------------------------------------------------
