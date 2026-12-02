@@ -58,10 +58,9 @@ pub async fn require_jwt(
 
     let mut validation = Validation::new(Algorithm::HS256);
     validation.algorithms = vec![Algorithm::HS256, Algorithm::HS384, Algorithm::HS512];
-    // No claim is mandatory: long-lived static API tokens often carry only `sub`.
+    // We check `exp` manually below (required + one-year cap); `nbf` is
+    // honoured by the library. Both get a little slack for clock skew.
     validation.required_spec_claims.clear();
-    // A token that does carry `exp`/`nbf` is held to it, with a little slack
-    // for clock skew between issuer and server.
     validation.validate_exp = true;
     validation.validate_nbf = true;
     validation.leeway = JWT_LEEWAY_SECONDS;

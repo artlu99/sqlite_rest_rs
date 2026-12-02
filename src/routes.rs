@@ -83,9 +83,8 @@ pub fn build_test_app_with_cors(state: Arc<AppState>, cors_origins: &[String]) -
     api_router(state, false, cors_origins)
 }
 
-/// Fail fast on a token file that would make authentication meaningless. A
-/// missing file is only warned about: it may be provisioned after start, and
-/// requests fail with 500 until it is.
+/// Fail fast on a token file that would make authentication meaningless:
+/// empty, missing, or group/world-readable files are all fatal at startup.
 fn check_token_file(path: &FsPath) -> AppResult<()> {
     match fs::metadata(path) {
         Ok(meta) if meta.len() == 0 => Err(ServerError::internal(format!(
@@ -206,7 +205,7 @@ async fn shutdown_signal() {
 
 /// Go sets `Server` to its ServerVersion ("sqlite-rest/<version> ...") on
 /// every response, success and error alike.
-pub(crate) fn server_header() -> HeaderValue {
+fn server_header() -> HeaderValue {
     HeaderValue::from_str(&format!("sqlite-rest/{}", env!("CARGO_PKG_VERSION")))
         .expect("server header is valid ASCII")
 }

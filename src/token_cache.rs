@@ -51,17 +51,15 @@ impl TokenFileCache {
             ServerError::internal(format!("failed to read auth token file: {err}"))
         })?;
 
+        // Store the mtime observed *before* the read. If the file changed
+        // between stat and read we hold newer content under an older mtime;
+        // the next request sees a newer mtime and self-corrects. Re-statting
+        // here could pair a fresh mtime with stale content and mask rotation.
         let mut guard = self
             .state
             .lock()
             .map_err(|_| ServerError::internal("token cache lock poisoned"))?;
-        // Re-check in case another task refreshed first.
-        let meta = fs::metadata(&self.path).ok();
-        let latest = meta.and_then(|m| m.modified().ok());
-        if guard.mod_time.is_some() && guard.mod_time == latest && !guard.content.is_empty() {
-            return Ok(guard.content.clone());
-        }
-        guard.mod_time = latest.or(mod_time);
+        guard.mod_time = mod_time;
         guard.content = content.clone();
         Ok(content)
     }
