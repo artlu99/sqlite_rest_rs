@@ -7,3 +7,11 @@
 # off makes unknown columns fail loudly ("no such column").
 [env]
 LIBSQLITE3_FLAGS = "SQLITE_DQS=0"
+# The `cc` crate compiles the bundled SQLite C source with musl-gcc when
+# targeting musl, instead of the host gcc linked against glibc.
+CC_x86_64_unknown_linux_musl = "musl-gcc"
+
+# Static musl target for portable release binaries (no glibc dependency).
+[target.x86_64-unknown-linux-musl]
+linker = "musl-gcc"
+rustflags = ["-C", "target-feature=+crt-static"]

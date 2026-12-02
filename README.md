@@ -219,6 +219,25 @@ cargo audit         # dependency vulnerability scan (also gated in CI)
 
 Requires Rust 1.89 or newer (MSRV set by `rusqlite` 0.41).
 
+### Portable release binary
+
+The release profile is tuned for size (full LTO, stripped, panic=abort). To
+produce a **static, self-contained** binary with no glibc dependency:
+
+```bash
+# one-time setup (Debian/Ubuntu; adjust for your distro)
+sudo apt-get install musl-tools
+rustup target add x86_64-unknown-linux-musl
+
+cargo build --release --target x86_64-unknown-linux-musl
+# -> target/x86_64-unknown-linux-musl/release/sqlite_rest_rs
+```
+
+The artifact is a stripped static-pie ELF (~3.2 MB). The musl linker, bundled
+SQLite C compiler, and `SQLITE_DQS=0` flag are configured in
+[`.cargo/config.toml`](.cargo/config.toml). Native glibc builds still work with
+plain `cargo build --release`.
+
 ## License
 
 MIT

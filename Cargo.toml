@@ -15,6 +15,17 @@ path = "src/lib.rs"
 name = "sqlite_rest_rs"
 path = "src/main.rs"
 
+# Optimize the release binary for size with full LTO; `strip` removes debug
+# symbols. `panic = "abort"` keeps panics from unwinding into the runtime,
+# which also drops the unwinding tables. Combine with the musl target in
+# .cargo/config.toml for a small, self-contained static binary.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
 [dependencies]
 
 axum = "0.8"
