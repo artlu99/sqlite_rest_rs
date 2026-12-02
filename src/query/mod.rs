@@ -3,7 +3,9 @@ mod ident;
 mod mutate;
 mod select;
 
-pub use filter::{CompiledParam, parse_filters_from_query, parse_query_clauses};
+pub use filter::{
+    CompiledParam, MAX_FILTER_NESTING, parse_filters_from_query, parse_query_clauses,
+};
 pub use mutate::{compile_delete, compile_insert, compile_update, compile_update_single};
 pub use select::{LimitOffset, compile_content_range, compile_exact_count, compile_select};
 

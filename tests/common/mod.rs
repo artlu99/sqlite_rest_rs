@@ -44,6 +44,16 @@ impl TestEnv {
         .unwrap()
     }
 
+    /// HS256 token with arbitrary claims, signed with the env's secret.
+    pub fn mint(&self, claims: &serde_json::Value) -> String {
+        encode(
+            &Header::new(Algorithm::HS256),
+            claims,
+            &EncodingKey::from_secret(b"topsecret"),
+        )
+        .unwrap()
+    }
+
     pub fn rewrite_secret(&self, secret: &[u8]) {
         std::fs::write(self.token_file.path(), secret).unwrap();
     }

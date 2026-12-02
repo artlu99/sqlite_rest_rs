@@ -11,7 +11,8 @@ use crate::query::{
 use crate::state::AppState;
 use crate::token_cache::TokenFileCache;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{BytesRejection, FailedToBufferBody};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -69,6 +70,10 @@ pub fn build_test_app(state: Arc<AppState>) -> Router {
     api_router(state)
 }
 
+/// Largest request body accepted on the write routes. A memory guard rather
+/// than a feature limit: set far above any realistic payload.
+pub const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
+
 fn api_router(state: Arc<AppState>) -> Router {
     let table_routes = Router::new()
         .route(
@@ -87,9 +92,32 @@ fn api_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .merge(table_routes)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Body of a write request that declared a JSON content type.
+///
+/// Checks `Content-Type` before reading anything, so an unsupported media type
+/// is reported without pulling the body in, and renders the size limit as the
+/// regular JSON error shape instead of axum's plain-text rejection.
+pub struct JsonPayload(pub Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for JsonPayload {
+    type Rejection = ServerError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        ensure_json_content_type(req.headers())?;
+        match Bytes::from_request(req, state).await {
+            Ok(bytes) => Ok(Self(bytes)),
+            Err(BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_))) => {
+                Err(ServerError::payload_too_large())
+            }
+            Err(other) => Err(ServerError::bad_request(other.body_text())),
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -170,10 +198,10 @@ async fn handle_insert(
     Path(table): Path<String>,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    body: JsonPayload,
 ) -> AppResult<Response> {
     let preference = parse_preference(&headers)?;
-    let rows = parse_payload_rows(&headers, &body)?;
+    let rows = parse_payload_rows(&body.0)?;
     let compiled = compile_insert(&table, &uri, &rows, preference)?;
 
     if preference.return_method == ReturnMethod::Representation {
@@ -190,11 +218,11 @@ async fn handle_update(
     Path(table): Path<String>,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    body: JsonPayload,
 ) -> AppResult<Response> {
     // Go only parses Prefer on GET and POST; writes ignore invalid values.
     let preference = parse_preference_lenient(&headers)?;
-    let row = parse_payload_object(&headers, &body)?;
+    let row = parse_payload_object(&body.0)?;
     let compiled = compile_update(&table, &uri, &row, false, preference)?;
 
     if preference.return_method == ReturnMethod::Representation {
@@ -211,11 +239,11 @@ async fn handle_update_single(
     Path(table): Path<String>,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    body: JsonPayload,
 ) -> AppResult<Response> {
     // Go only parses Prefer on GET and POST; writes ignore invalid values.
     let preference = parse_preference_lenient(&headers)?;
-    let row = parse_payload_object(&headers, &body)?;
+    let row = parse_payload_object(&body.0)?;
     let compiled = compile_update_single(&table, &uri, &row, preference)?;
 
     if preference.return_method == ReturnMethod::Representation {
@@ -246,10 +274,9 @@ async fn handle_delete(
     Ok(empty_status(StatusCode::ACCEPTED))
 }
 
-fn parse_payload_rows(headers: &HeaderMap, body: &Bytes) -> AppResult<Vec<Map<String, JsonValue>>> {
-    ensure_json_content_type(headers)?;
-    // Go's getInputPayload swallows JSON decode errors and falls through to
-    // ErrUnsupportedMediaType, so every malformed payload is a 415.
+fn parse_payload_rows(body: &Bytes) -> AppResult<Vec<Map<String, JsonValue>>> {
+    // A payload that is not valid JSON is treated like an unsupported media
+    // type, matching the status Go answers for it.
     let value: JsonValue =
         serde_json::from_slice(body).map_err(|_| ServerError::unsupported_media_type())?;
     match value {
@@ -267,9 +294,9 @@ fn parse_payload_rows(headers: &HeaderMap, body: &Bytes) -> AppResult<Vec<Map<St
     }
 }
 
-fn parse_payload_object(headers: &HeaderMap, body: &Bytes) -> AppResult<Map<String, JsonValue>> {
-    // Match Go CompileAsUpdate's check order: columns, then row count.
-    let rows = parse_payload_rows(headers, body)?;
+fn parse_payload_object(body: &Bytes) -> AppResult<Map<String, JsonValue>> {
+    // Check order: columns first, then row count.
+    let rows = parse_payload_rows(body)?;
     let has_columns = rows.iter().any(|row| !row.is_empty());
     if !has_columns {
         return Err(ServerError::bad_request("no columns to insert"));

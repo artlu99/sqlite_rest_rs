@@ -201,6 +201,25 @@ Success gate: `cargo test` covers the behaviors above; no ignored failing parity
 
 ---
 
+## 11. Post-review hardening (done)
+
+A side-by-side review against the Go binary (150 identical requests) surfaced one
+process crash and several silent behaviour changes that 91 green tests had
+missed, because every fixture had a single shape and nothing exercised the real
+binary. Each fix below is pinned by a generated matrix or a process-level test
+rather than one hand-picked case.
+
+- [x] Filter parser no longer aborts the process on deeply nested input (stack overflow at ~3 000 levels): nesting capped at 200 → `400 query nesting is too deep` ([`src/query/filter.rs`](src/query/filter.rs) `MAX_FILTER_NESTING`); depth ladder in [`tests/matrix.rs`](tests/matrix.rs), real-binary survival test in [`tests/process.rs`](tests/process.rs)
+- [x] JWT: tokens carrying `aud` were rejected by a library default — fixed. `exp`/`nbf` are honoured when present (60 s leeway), no claim is required. 401 hints are short and library-neutral ([`src/auth.rs`](src/auth.rs); claims matrix in [`tests/matrix.rs`](tests/matrix.rs), hints in [`tests/auth.rs`](tests/auth.rs))
+- [x] `--db-dsn` takes a plain path or a SQLite `file:` URI; a go-sqlite3-style DSN or the empty string is refused at startup instead of silently serving a different (empty) database ([`src/db.rs`](src/db.rs) `validate_db_target`; [`tests/process.rs`](tests/process.rs))
+- [x] Unknown columns fail loudly in every slot (filters included): bundled SQLite built with `SQLITE_DQS=0` ([`.cargo/config.toml`](.cargo/config.toml)); 10-slot × malformed/unknown identifier matrix in [`tests/matrix.rs`](tests/matrix.rs)
+- [x] `500` messages carry SQLite's message only, never the compiled statement ([`src/db.rs`](src/db.rs) `sqlite_message`)
+- [x] Request body limit is explicit (100 MiB, was axum's 2 MiB default); `415` is judged before the body is read; `413` uses the JSON error shape ([`src/routes.rs`](src/routes.rs) `JsonPayload`, `MAX_BODY_BYTES`)
+- [x] Foreign keys documented as enforced, proven on every write path (README "Foreign keys", [`tests/matrix.rs`](tests/matrix.rs)); `Db::open` and its PRAGMAs are now exercised by tests (file-based opens; in-memory DBs apply the same PRAGMAs)
+- [x] README rewritten standalone-first: Authentication, Foreign keys, Limits and safety; "Intentional differences" corrected (stale `select=` note removed; FK, `gte`/`lte`, body cap, `HEAD`, error content-type added)
+
+---
+
 ## Agent working rules
 
 1. Prefer extending existing modules over new crates.
@@ -214,9 +233,9 @@ Success gate: `cargo test` covers the behaviors above; no ignored failing parity
 
 ## Suggested next batch (pick in order)
 
-1. **Publishing:** set up crates.io release flow, tags, and a versioning policy if this ships publicly.
-2. **Connection pool** (`r2d2_sqlite`) only if real-world load shows `Mutex<Connection>` contention (§6 evaluation says deferred).
-3. **More parity surface if ever asked:** migrate subcommand, metrics/pprof, RSA JWT, RBAC, CORS config — all explicitly out of scope until requested.
+1. **Standalone framing:** drop the Go comparison from README/PLAN now that a simple standalone feature set is the target (keep the "Intentional differences" section only as long as it is useful).
+2. **Declared-type JSON shaping:** decide whether `BOOLEAN` / `DATETIME`-declared columns should be converted (currently returned exactly as stored — see README "Values keep their SQLite type").
+3. **Connection pool** (`r2d2_sqlite`) only if real-world load shows `Mutex<Connection>` contention (§6 evaluation says deferred; a read benchmark against the Go binary showed Rust ahead at 16-way concurrency).
 
 ---
 
@@ -226,3 +245,4 @@ Success gate: `cargo test` covers the behaviors above; no ignored failing parity
 - [x] README documents Prefer return/resolution and filter grammar
 - [x] Manual bookstore check against Go README curls succeeds with HS256 token
 - [x] Sections 1–10: no `[ ]` boxes remain — everything in scope is done; the only open items are explicitly deferred/publishing-related (connection pool on demonstrated contention, postgrest client, crates.io release flow, migrate/metrics/RSA which stay out of scope unless asked)
+- [x] §11 post-review hardening: crash, auth, DSN, DQS, error text, body limit and FK docs — 113 tests green, each fix pinned by a matrix or process-level test

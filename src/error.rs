@@ -57,6 +57,10 @@ impl ServerError {
         Self::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported Media Type")
     }
 
+    pub fn payload_too_large() -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large")
+    }
+
     pub fn unsupported_operator(op: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "Unsupported Operator")
             .with_hint(format!("operator \"{}\" is unsupported", op.into()))

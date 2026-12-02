@@ -3,7 +3,7 @@ name = "sqlite_rest_rs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "PostgREST-compatible REST API over SQLite (Rust rewrite skeleton)"
+description = "PostgREST-shaped REST API over SQLite"
 license = "MIT"
 readme = "README.md"
 

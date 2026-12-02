@@ -113,3 +113,72 @@ async fn server_header_present_on_errors_and_success() {
         HeaderValue::from_str(&format!("sqlite-rest/{}", env!("CARGO_PKG_VERSION"))).unwrap()
     );
 }
+
+/// Tokens issued by an identity provider carry an `aud` claim. No audience is
+/// configured here, so the claim is accepted rather than required to match.
+#[tokio::test]
+async fn token_with_audience_claim_is_accepted() {
+    let env = books_env(&["books"]);
+    for claims in [
+        serde_json::json!({"sub": "u1", "aud": "my-api"}),
+        serde_json::json!({"aud": ["my-api", "other"]}),
+    ] {
+        let auth = format!("Bearer {}", env.mint(&claims));
+        let resp = send(env.app(), get("/books", &auth)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{claims}");
+    }
+}
+
+/// Rejection hints are short and stable; the JWT library's own error text
+/// leaks parser internals (the algorithms it knows about, serde messages).
+#[tokio::test]
+async fn rejection_hints_are_short_and_stable() {
+    let env = books_env(&["books"]);
+    let hint_of = |auth: String| {
+        let app = env.app();
+        async move {
+            let resp = send(app, get("/books", &auth)).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{auth}");
+            body_json(resp.into_body()).await["hint"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    // header.payload with no signature
+    let unsigned = format!("{}.", env.token.rsplit_once('.').unwrap().0);
+    // the same payload and signature under a header naming another algorithm
+    let segments: Vec<&str> = env.token.split('.').collect();
+    let (payload, signature) = (segments[1], segments[2]);
+    let alg_none = format!("eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.{payload}.");
+    let alg_rs256 = format!("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.{payload}.{signature}");
+
+    let cases = [
+        (
+            format!("Bearer {}", env.mint_token_for_secret(b"other-secret")),
+            "token signature is invalid",
+        ),
+        (format!("Bearer {unsigned}"), "token signature is invalid"),
+        (
+            format!("Bearer {alg_rs256}"),
+            "token signing algorithm is not allowed",
+        ),
+        (format!("Bearer {alg_none}"), "token is malformed"),
+        ("Bearer a.b".into(), "token is malformed"),
+        ("Bearer not-a-jwt".into(), "token is malformed"),
+    ];
+    for (auth, expected) in cases {
+        let hint = hint_of(auth.clone()).await;
+        assert_eq!(hint, expected, "{auth}");
+        for leak in [
+            "expected one of",
+            "line 1 column",
+            "HS384",
+            "invalid symbol",
+        ] {
+            assert!(!hint.contains(leak), "{auth}: {hint}");
+        }
+        assert!(hint.len() < 60, "{auth}: {hint}");
+    }
+}

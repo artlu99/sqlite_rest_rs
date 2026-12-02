@@ -16,9 +16,9 @@ pub struct ServeConfig {
     #[arg(long, default_value = "0.0.0.0:8080")]
     pub http_addr: String,
 
-    /// Database data source name (SQLite path)
+    /// SQLite database file, or a SQLite `file:` URI (e.g. `file:books.db?mode=ro`)
     #[arg(long)]
-    pub db_dsn: PathBuf,
+    pub db_dsn: String,
 
     /// Path to the HMAC token file (HS256 / HS384 / HS512)
     #[arg(long)]

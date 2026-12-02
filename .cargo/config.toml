@@ -1,0 +1,9 @@
+# Build the bundled SQLite without the "double-quoted string" fallback.
+#
+# With the fallback on, a double-quoted identifier that matches no column is
+# silently treated as a string literal, so a typo like `?status=eq.open`
+# compiles to `"status" = 'open'` and matches nothing instead of failing.
+# Every identifier this server emits is double-quoted, so turning the fallback
+# off makes unknown columns fail loudly ("no such column").
+[env]
+LIBSQLITE3_FLAGS = "SQLITE_DQS=0"

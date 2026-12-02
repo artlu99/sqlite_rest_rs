@@ -12,6 +12,11 @@ pub struct CompiledParam {
 
 const RESERVED: &[&str] = &["select", "order", "limit", "offset", "on_conflict"];
 
+/// Maximum nesting of `and(` / `or(` groups and `not.` prefixes. Far above any
+/// useful query; the parser recurses per level, and unbounded input used to
+/// overflow the thread stack and abort the process.
+pub const MAX_FILTER_NESTING: usize = 200;
+
 /// Decode a raw query string into key/value pairs (`%XX` and `+` decoded).
 pub(crate) fn decode_query_pairs(query: &str) -> Vec<(String, String)> {
     form_urlencoded::parse(query.as_bytes())
@@ -45,6 +50,13 @@ pub fn parse_filters_from_query(uri: &Uri) -> AppResult<Vec<CompiledParam>> {
 }
 
 pub fn parse_query_clauses(input: &str) -> AppResult<Vec<CompiledParam>> {
+    parse_query_clauses_at(input, 0)
+}
+
+fn parse_query_clauses_at(input: &str, nesting: usize) -> AppResult<Vec<CompiledParam>> {
+    if nesting > MAX_FILTER_NESTING {
+        return Err(ServerError::bad_request("query nesting is too deep"));
+    }
     let s = input.trim();
     if s.is_empty() {
         return Ok(vec![]);
@@ -58,20 +70,27 @@ pub fn parse_query_clauses(input: &str) -> AppResult<Vec<CompiledParam>> {
         }
         let mut out = Vec::new();
         for sub in tokenize_subqueries(s) {
-            out.extend(parse_query_clauses(&sub)?);
+            out.extend(parse_query_clauses_at(&sub, nesting + 1)?);
         }
         return Ok(out);
     }
 
     if let Some(rest) = s.strip_prefix("not.") {
-        return negate(parse_query_clauses(rest)?);
+        return negate(parse_query_clauses_at(rest, nesting + 1)?);
     }
     // Match Go: require `and(` / `or(` prefix, then strip only the operator name.
+    // The group itself counts as the nesting level, so the operator does not.
     if s.starts_with("and(") {
-        return join("and", parse_query_clauses(s.strip_prefix("and").unwrap())?);
+        return join(
+            "and",
+            parse_query_clauses_at(s.strip_prefix("and").unwrap(), nesting)?,
+        );
     }
     if s.starts_with("or(") {
-        return join("or", parse_query_clauses(s.strip_prefix("or").unwrap())?);
+        return join(
+            "or",
+            parse_query_clauses_at(s.strip_prefix("or").unwrap(), nesting)?,
+        );
     }
 
     // column.operator.value | column.not.operator.value

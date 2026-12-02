@@ -1,8 +1,6 @@
 # sqlite-rest (Rust)
 
-Drop-in Rust rewrite of [sqlite-rest](https://github.com/b4fun/sqlite-rest): serve a PostgREST-shaped HTTP API over SQLite.
-
-Single crate, one binary (`sqlite-rest serve`), same CLI flags, same status codes and error JSON shape `{message, code?, hint?}`.
+PostgREST-shaped HTTP API over SQLite, in a single Rust binary (`sqlite-rest serve`). It began as a rewrite of [sqlite-rest](https://github.com/b4fun/sqlite-rest) and keeps its request shapes, status codes and error JSON `{message, code?, hint?}`; see [Intentional differences from Go](#intentional-differences-from-go).
 
 ## Quick start
 
@@ -20,8 +18,7 @@ cargo run -- serve \
   --http-addr 127.0.0.1:8080
 ```
 
-Then mint an HS256 JWT signed with `topsecret` (any claims are accepted; see the
-[Go README](https://github.com/b4fun/sqlite-rest#generate-authentication-token)) and query:
+Then mint an HS256 JWT signed with `topsecret` and query:
 
 ```bash
 export AUTH_TOKEN=<jwt>
@@ -34,17 +31,48 @@ curl -s -H "Authorization: Bearer $AUTH_TOKEN" 'http://127.0.0.1:8080/books?id=e
 curl -s -H "Authorization: Bearer $AUTH_TOKEN" 'http://127.0.0.1:8080/books?price=lt.10'
 ```
 
-## CLI flags (parity with Go `serve`)
+## CLI flags
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--http-addr` | `0.0.0.0:8080` | listen address |
-| `--db-dsn` | required | SQLite path / DSN |
+| `--db-dsn` | required | SQLite database file, or a SQLite `file:` URI (see below) |
 | `--auth-token-file` | required unless `--auth-disabled` | HMAC secret for HS256/384/512 JWT; hot-reloaded on mtime change |
 | `--auth-disabled` | off | disable JWT auth entirely — local testing only, mutually exclusive with `--auth-token-file` |
 | `--security-allow-table` | empty (deny all) | comma-separated tables/views |
 
+`--db-dsn` takes a plain path (`./bookstore.sqlite3`; the file is created if
+missing) or a SQLite URI for open-time options, for example
+`file:bookstore.sqlite3?mode=ro` to serve a database read-only. Anything else
+with a query string is refused at startup — in particular a `go-sqlite3` DSN
+such as `bookstore.sqlite3?_journal_mode=WAL` is not a file name here.
+
 Graceful shutdown on SIGINT **and** SIGTERM.
+
+## Authentication
+
+Requests carry `Authorization: Bearer <jwt>`, signed (HS256, HS384 or HS512)
+with the secret in the token file. The file's raw bytes are the key — create it
+without a trailing newline (`printf 'topsecret' > test.token`).
+
+Validation is deliberately permissive about *which* claims a token carries and
+strict about the ones it does carry:
+
+- No claim is mandatory. A token with only `sub` — or no claims at all — is
+  accepted, so long-lived static API tokens work.
+- `exp` and `nbf` are honoured when present, with 60 seconds of leeway for clock
+  skew. Expired or not-yet-valid tokens get `401`.
+- `aud`, `iss` and `sub` are not compared against anything (no expected values
+  are configured), so tokens issued by an identity provider are accepted as long
+  as the signature and validity window check out.
+
+## Foreign keys
+
+Foreign key constraints are **enforced** (`PRAGMA foreign_keys = ON`): an insert
+or update that references a missing row, or a delete that would orphan one, is
+rejected with `500 {"message":"FOREIGN KEY constraint failed"}`. The whole
+statement is rejected, so a batch with one dangling row inserts nothing.
+Schemas without foreign keys are unaffected.
 
 ## Filters
 
@@ -69,7 +97,29 @@ Nested logical filters, joined with `and` at the top level:
 ?or=(id.eq.1,not.and(id.gte.3))    # (id = 1 OR (NOT (id >= 3)))
 ```
 
-Values are always bound as parameters; table/column names are validated.
+Values are always bound as parameters; table and column names are validated
+(see [Limits and safety](#limits-and-safety)).
+
+## Limits and safety
+
+- **Identifiers must be plain names** (`[A-Za-z0-9_]`, not starting with a
+  digit) wherever a request names a table or column: `select`, `order`,
+  `on_conflict`, filter columns and payload keys. Anything else is a
+  `400 invalid identifier` before SQL is built.
+- **Unknown columns fail loudly.** A name that matches no column is a
+  `500 no such column` in every slot, including filters — a typo such as
+  `?status=eq.open` is an error, not a query that silently matches nothing.
+- **Filter nesting is capped** at 200 levels of `and(...)` / `or(...)` groups
+  and `not.` prefixes; deeper queries get `400 query nesting is too deep`.
+- **Request bodies are capped** at 100 MiB; larger payloads get
+  `413 {"message":"Payload Too Large"}`. (Bodies are held in memory.)
+- **Error messages name the problem, not the statement.** SQLite's own message
+  is returned as-is (`no such column: price`, `UNIQUE constraint failed:
+  books.id`, `FOREIGN KEY constraint failed`); the compiled SQL is never echoed.
+- **Values keep their SQLite type.** Writes bind JSON numbers as integers or
+  reals, strings as text, `null` as NULL, and nested objects/arrays as JSON
+  text. Reads return integers, reals, text, NULL, and BLOBs as base64 strings;
+  declared column types such as `BOOLEAN` or `DATETIME` are not converted.
 
 ## Shaping results
 
@@ -106,6 +156,9 @@ Empty JSON payloads (`[]`, `[{}]`) answer `400` hint `no columns to insert`, lik
 
 ## Intentional differences from Go
 
+This server started as a rewrite of [b4fun/sqlite-rest](https://github.com/b4fun/sqlite-rest)
+and keeps its request shapes. Where it differs on purpose:
+
 - **`Prefer: return=representation` is honored** on POST/PATCH/PUT/DELETE via
   SQLite `RETURNING`; Go ignores it. Because Go never parses `Prefer` on
   PATCH/PUT/DELETE at all, Rust also *ignores invalid preference values* on
@@ -113,25 +166,25 @@ Empty JSON payloads (`[]`, `[{}]`) answer `400` hint `no columns to insert`, lik
   everywhere (Go has no `return=` handling; unknown `count=`/`resolution=`
   values still answer `400` on GET/POST, with the raw value casing kept in
   the hint).
-- **`?select=` with a name matching no column** returns `200` with a
-  literal-string column (SQLite's double-quoted-string fallback) where Go
-  answers `500 no such column`.
-- **`403 Access Restricted` bodies** are `application/json`; the Go server's
-  security middleware answers `text/plain` with the same JSON body.
-- **Identifiers are validated.** Go interpolates `select`/`order`/`on_conflict`
-  input into SQL raw (its own code carries a FIXME about injection). This
-  rewrite validates every piece against the `[A-Za-z0-9_]` charset and rejects
-  anything else with `400 invalid identifier`; `order` direction slots are
-  whitelisted to `asc|desc|nullsfirst|nullslast` (`400` instead of Go's SQLite
-  `500` on garbage).
+- **Foreign keys are enforced** (see above); Go leaves them off, so a schema
+  that only worked because constraints were ignored will start rejecting
+  writes.
+- **`gte` and `lte`** are accepted as aliases of `ge` and `le`.
+- **Identifiers are validated, unknown columns fail loudly, filter nesting is
+  capped at 200, bodies at 100 MiB, and error messages omit the SQL** (see
+  [Limits and safety](#limits-and-safety)). Go interpolates identifiers into
+  SQL raw, accepts unbounded nesting and bodies, and lets SQLite's
+  double-quoted-string fallback turn an unknown column into a string literal.
 - **`ilike`** emulates case-insensitivity with `lower(col) LIKE lower(?)`; there
   is no `ILIKE` in SQLite.
+- **Errors are `application/json` without a trailing newline**; Go answers
+  every error as sniffed `text/plain` and ends every JSON body with `\n`.
+- **`HEAD` is served** like `GET` (without a body); Go answers `405`.
 
 Everything else — status codes, error JSON, strconv-style `500` texts, `415`
 on malformed JSON bodies, `net/url`-style pair dropping (`;` segments,
 invalid escapes), int64-wrapped `Content-Range`, empty-value param semantics,
-the `expect to specifiy` typo — is matched to the Go server, verified against
-the upstream integration suite.
+the `expect to specifiy` typo — is matched to the Go server.
 
 ## Development
 
