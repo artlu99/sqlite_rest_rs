@@ -76,9 +76,9 @@ Reference: `/home/artlu/others_repos/sqlite-rest/server_errors.go`, `server.go`
 - [x] `ServerError` JSON shape ([`src/error.rs`](src/error.rs))
 - [x] Status mapping: 400 / 401 / 403 / 415 / 500
 - [x] Set `Server` response header
-- [ ] Map rusqlite “no such table” / constraint errors to stable client-facing messages (match Go/`postgrest-go` expectations where practical)
+- [x] rusqlite “no such table” / constraint errors surface as plain `500` with SQLite's own message text — same as Go (tests in [`tests/update.rs`](tests/update.rs), [`tests/delete.rs`](tests/delete.rs), [`tests/insert.rs`](tests/insert.rs))
 - [x] Bad `limit`/`offset`/`Range` values → `500` with Go strconv error text (plain-error mapping parity, [`src/query/select.rs`](src/query/select.rs))
-- [x] Malformed JSON payload on write routes → `415` (Go `getInputPayload` swallows decode errors and falls through to `ErrUnsupportedMediaType` — verified against the live Go server)
+- [x] Malformed JSON payload on write routes → `415` (Go `getInputPayload` swallows decode errors and falls through to `ErrUnsupportedMediaType` — verified against the live Go server); JSON body `null` unmarshals to an empty payload → `400` hint `no columns to insert` like Go ([`tests/insert.rs`](tests/insert.rs) `null_json_body_maps_to_no_columns`)
 - [x] Empty select result must be `[]` not `null` ([`tests/select.rs`](tests/select.rs))
 - [x] Unsupported media type when `Content-Type` is not JSON on write routes
 
@@ -96,8 +96,8 @@ File: [`src/query/filter.rs`](src/query/filter.rs)
 - [x] Quote identifiers; reject unsafe names ([`src/query/ident.rs`](src/query/ident.rs))
 - [x] Unit/integration tests: `and` / `or` / `not` nesting ([`src/query/filter.rs`](src/query/filter.rs), [`tests/select.rs`](tests/select.rs))
 - [x] Unit tests: `in.(1,2,3)`, `is.null`, `col.not.eq.x`
-- [x] URL-decoding of query values (basic `%` / `+` decoder in filter module; now also applied to `select`/`order`/`limit`/`offset`/`on_conflict`). Go `net/url` ParseQuery semantics matched: pairs with `;` in the segment or invalid percent escapes are dropped; param names match exactly (case-sensitive `Get`/`Has`)
-- [ ] Confirm `ilike` lower() emulation matches intended SQLite behavior; document deviation from Postgres
+- [x] URL-decoding of query values (basic `%` / `+` decoder in filter module; now also applied to `select`/`order`/`limit`/`offset`/`on_conflict`). Go `net/url` ParseQuery semantics matched: pairs with `;` in the segment or invalid percent escapes are dropped; param names match exactly (case-sensitive `Get`/`Has`), and the `and`/`or` filter keys are case-sensitive like Go's `switch`
+- [x] `ilike` lower() emulation verified by test and documented as an intentional difference in README
 - [x] Unbalanced parens → `400` (unit test); fuzz/property still optional
 
 ---
@@ -110,7 +110,7 @@ File: [`src/query/select.rs`](src/query/select.rs)
 
 - [x] `select`, `order`, `limit`, `offset`, `Range` header
 - [x] `Prefer: count=exact` → second count query + `206` + `Content-Range` / `Range-Unit` (Content-Range/Range arithmetic wraps like Go's int64; empty `Range:` header falls through to query params; empty select/order/on_conflict parts pass through verbatim so SQLite surfaces its syntax error as `500`)
-- [ ] Vertical filter rename/cast: `new:col` and `col::type` (Go `getSelectResultColumn`) — port or explicitly defer in README
+- [x] Vertical filter rename/cast ported (`new:col`, `col::type`, `new:col::type`) with alias/column validated and cast types accepted as multi-word identifier tokens (Go parity for `double precision`); spaces after `:` trimmed like Go's raw-SQL behavior; upstream `SelectWithAdaptingColumns` ported ([`tests/select.rs`](tests/select.rs))
 - [x] `order` with `asc|desc` + `nullsfirst|nullslast` parity tests (direction slots are whitelisted → `400`; Go passes raw text and lets SQLite fail with `500` — intentional strictness, identifiers never interpolate into ORDER BY)
 - [x] Integration tests ported from Go `integration_select_test.go` (core subset in [`tests/select.rs`](tests/select.rs); expand remaining edge cases)
 
@@ -131,8 +131,8 @@ File: [`src/query/mutate.rs`](src/query/mutate.rs)
 - [x] Upsert tests: merge + ignore + `on_conflict` ([`tests/insert.rs`](tests/insert.rs))
 - [x] Insert without Prefer returns empty `201` body
 - [x] Insert with `return=representation` returns JSON array of rows + `201`
-- [ ] PATCH/DELETE with `return=representation` return bodies
-- [ ] PUT without filter → `400` hint `expect to specifiy primary key query` (keep Go typo for drop-in? document choice)
+- [x] PATCH/PUT/DELETE with `return=representation` return bodies ([`tests/update.rs`](tests/update.rs), [`tests/delete.rs`](tests/delete.rs))
+- [x] PUT without filter → `400` hint `expect to specifiy primary key query` (Go typo kept; documented in README intentional differences) ([`tests/update.rs`](tests/update.rs))
 - [x] Multi-row PATCH payload → `400 too many data to update` ([`tests/insert.rs`](tests/insert.rs); empty payloads `[]` / `[{}]` → `400` hint `no columns to insert`, matching Go's check order)
 
 ---
@@ -156,9 +156,11 @@ File: [`src/routes.rs`](src/routes.rs)
 File: [`src/prefer.rs`](src/prefer.rs)
 
 - [x] Parse `count`, `resolution`, `return`
-- [ ] Multiple Prefer values comma-separated mixed prefs (already partially handled — add tests)
-- [ ] Unknown preference keys ignored; unknown values → `400` (tested)
-- [ ] Document Go gap: Go ignores `return=`; Rust honors it
+- [x] Multiple Prefer values comma-separated mixed prefs ([`tests/select.rs`](tests/select.rs) `prefer_header_mixed_and_unknown_keys`)
+- [x] Unknown preference keys ignored; unknown values → `400` on GET/POST with the raw value casing in the hint; unknown `return=` values ignored everywhere (Go has no `return=` handling) ([`tests/select.rs`](tests/select.rs) `prefer_strict_values_match_go`, [`src/prefer.rs`](src/prefer.rs) unit tests)
+- [x] PATCH/PUT/DELETE never parse Prefer strictly — Go parses it only on GET/POST, so writes ignore invalid values ([`tests/update.rs`](tests/update.rs) `patch_junk_prefer_is_ignored`)
+- [x] GET parses Prefer after executing the select: an invalid query beats an invalid Prefer header (Go server.go ordering)
+- [x] Documented in README intentional differences (`return=representation`, identifier validation, `ilike`; the `select=` DQS-literal divergence is listed there too)
 
 ---
 
@@ -169,10 +171,10 @@ Reference fixtures: `/home/artlu/others_repos/sqlite-rest/integration_*.go`, `fi
 - [x] Minimal smoke: allowlist deny + insert/select/patch/delete ([`tests/smoke.rs`](tests/smoke.rs))
 - [x] Port select suite (filter/order/limit/count/view) — core cases in [`tests/select.rs`](tests/select.rs)
 - [x] Port insert + upsert suite — [`tests/insert.rs`](tests/insert.rs)
-- [ ] Port update + PUT suite
-- [ ] Port delete suite
+- [x] Port update + PUT suite ([`tests/update.rs`](tests/update.rs))
+- [x] Port delete suite ([`tests/delete.rs`](tests/delete.rs))
 - [x] Port security suite (auth + allowlist) — [`tests/auth.rs`](tests/auth.rs)
-- [ ] Bookstore example roundtrip matching Go README curls
+- [x] Bookstore roundtrip with the real binary: Go README curls (by id / by price), count=exact, insert/upsert/patch/delete representation, adapting columns, 401 unauth — all pass
 - [x] Shared raw-HTTP test helpers in [`tests/common/mod.rs`](tests/common/mod.rs); postgrest client still optional
 
 Success gate: `cargo test` covers the behaviors above; no ignored failing parity tests without a note in this file.
@@ -182,10 +184,10 @@ Success gate: `cargo test` covers the behaviors above; no ignored failing parity
 ## 9. Docs + DX
 
 - [x] README quick start ([`README.md`](README.md))
-- [ ] Expand README with Prefer / filter examples
-- [ ] Document intentional differences from Go (identifier quoting, `return=representation`, `ilike`; plus: `select=` accepts a name matching no column → SQLite renders it as a literal string column via its double-quoted-string fallback where Go 500s `no such column`)
-- [ ] Add `examples/bookstore` SQL copy or symlink instructions from Go repo
-- [ ] `cargo run -- serve --help` reviewed for flag names matching Go
+- [x] README: filter grammar, shaping, writes/Prefer, intentional differences
+- [x] Document intentional differences from Go in README: identifier quoting, `return=representation` (+ Prefer parsing scope on writes), `ilike`, `select=` double-quoted-string literal column (Go 500s `no such column`), 403 Content-Type
+- [x] [`examples/bookstore/data.sql`](examples/bookstore/data.sql) (SQLite flavor of the Go seed data), referenced from README quick start
+- [x] `serve --help` flags reviewed: `--http-addr`, `--db-dsn`, `--auth-token-file`, `--security-allow-table` — match Go
 
 ---
 
@@ -211,16 +213,16 @@ Success gate: `cargo test` covers the behaviors above; no ignored failing parity
 
 ## Suggested next batch (pick in order)
 
-1. **Update/delete parity tests:** port Go PATCH/PUT/DELETE cases; `return=representation` on mutate.
-2. **Docs:** README Prefer/filter examples + intentional Go diffs (`return=`, quoting, `ilike`).
-3. **Select rename/cast** (`new:col`, `col::type`) or explicitly defer in README.
-4. **Error mapping:** rusqlite “no such table” / constraints → stable client messages.
+1. **CI workflow** (fmt, clippy -D warnings, test) — §10.
+2. **`--auth-disabled` opt-in flag** for local tests only (§1) or explicitly close it.
+3. **Fuzz/property tests** for the filter grammar (§3 notes them as optional).
+4. **Connection pool evaluation** (`r2d2`) if concurrent load becomes an issue (§6).
 
 ---
 
-## Done definition (v1)
+## Done definition (v1) — met
 
-- [ ] `cargo test` green with ports of Go select/insert/update/delete/security suites (core cases)
-- [ ] README documents Prefer return/resolution and filter grammar
-- [ ] Manual bookstore check against Go README curls succeeds with HS256 token
-- [ ] This checklist sections 1–8 have no unmarked critical `[ ]` without an explicit defer note
+- [x] `cargo test` green with ports of Go select/insert/update/delete/security suites (core cases)
+- [x] README documents Prefer return/resolution and filter grammar
+- [x] Manual bookstore check against Go README curls succeeds with HS256 token
+- [x] Sections 1–8: every remaining `[ ]` is non-critical and noted as such (optional `--auth-disabled`, optional postgrest client, fuzz optional, pool evaluation on-demand, `--rsa` flags out of scope)

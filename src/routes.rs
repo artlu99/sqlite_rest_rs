@@ -3,7 +3,7 @@ use crate::auth::require_jwt;
 use crate::config::ServeConfig;
 use crate::db::Db;
 use crate::error::{AppResult, ServerError};
-use crate::prefer::{CountMethod, ReturnMethod, parse_preference};
+use crate::prefer::{CountMethod, ReturnMethod, parse_preference, parse_preference_lenient};
 use crate::query::{
     compile_content_range, compile_delete, compile_exact_count, compile_insert, compile_select,
     compile_update, compile_update_single,
@@ -119,9 +119,12 @@ async fn handle_select(
     uri: Uri,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let preference = parse_preference(&headers)?;
     let select = compile_select(&table, &uri, &headers)?;
     let rows = state.db_query_maps(select).await?;
+
+    // Go parses preferences only after the select has run, so an invalid
+    // query surfaces before an invalid Prefer header does.
+    let preference = parse_preference(&headers)?;
 
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
@@ -175,7 +178,8 @@ async fn handle_update(
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<Response> {
-    let preference = parse_preference(&headers)?;
+    // Go only parses Prefer on GET and POST; writes ignore invalid values.
+    let preference = parse_preference_lenient(&headers)?;
     let row = parse_payload_object(&headers, &body)?;
     let compiled = compile_update(&table, &uri, &row, false, preference)?;
 
@@ -195,7 +199,8 @@ async fn handle_update_single(
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<Response> {
-    let preference = parse_preference(&headers)?;
+    // Go only parses Prefer on GET and POST; writes ignore invalid values.
+    let preference = parse_preference_lenient(&headers)?;
     let row = parse_payload_object(&headers, &body)?;
     let compiled = compile_update_single(&table, &uri, &row, preference)?;
 
@@ -214,7 +219,8 @@ async fn handle_delete(
     uri: Uri,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let preference = parse_preference(&headers)?;
+    // Go only parses Prefer on GET and POST; writes ignore invalid values.
+    let preference = parse_preference_lenient(&headers)?;
     let compiled = compile_delete(&table, &uri, preference)?;
 
     if preference.return_method == ReturnMethod::Representation {
@@ -241,6 +247,8 @@ fn parse_payload_rows(headers: &HeaderMap, body: &Bytes) -> AppResult<Vec<Map<St
             })
             .collect(),
         JsonValue::Object(map) => Ok(vec![map]),
+        // Go unmarshals `null` into a nil map without error -> empty payload.
+        JsonValue::Null => Ok(vec![Map::new()]),
         _ => Err(ServerError::unsupported_media_type()),
     }
 }

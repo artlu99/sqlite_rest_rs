@@ -188,6 +188,150 @@ async fn unsupported_media_type_on_write() {
     assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
 
+#[tokio::test]
+async fn select_ilike_is_case_insensitive() {
+    let env = test_table_env();
+    // lower() emulation: uppercase pattern matches lowercase data.
+    let resp = send(env.app(), get("/test?select=id&s=ilike.A", &env.bearer())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(body, serde_json::json!([{"id": 1}]));
+}
+
+#[tokio::test]
+async fn prefer_header_mixed_and_unknown_keys() {
+    let env = test_table_env();
+    let auth = env.bearer();
+    let req = |prefer: &str| {
+        Request::builder()
+            .uri("/test?select=id&order=id.asc&limit=2")
+            .header("Authorization", &auth)
+            .header("Prefer", prefer)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // Mixed preferences parse; unknown keys are ignored (Go parity).
+    let resp = send(
+        env.app(),
+        req("count=exact, unknown=whatever, return=minimal"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+
+    let resp = send(env.app(), req("unknown=whatever")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn prefer_strict_values_match_go() {
+    let env = test_table_env();
+    let auth = env.bearer();
+    let req = |prefer: &str| {
+        Request::builder()
+            .uri("/test")
+            .header("Authorization", &auth)
+            .header("Prefer", prefer)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let resp = send(env.app(), req("count=PLANNED")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp.into_body()).await;
+    // Go's hint keeps the raw value casing.
+    assert_eq!(body["hint"], "unsupported count preference: PLANNED");
+
+    // Go has no `return=` handling at all: unknown values are ignored, not 400.
+    let resp = send(env.app(), req("return=bogus")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Go parses Prefer only after the select has run, so an invalid query
+    // wins when both are bad.
+    let resp = send(
+        env.app(),
+        Request::builder()
+            .uri("/test?limit=abc")
+            .header("Authorization", &auth)
+            .header("Prefer", "count=planned")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(
+        body["message"],
+        "strconv.ParseInt: parsing \"abc\": invalid syntax"
+    );
+}
+
+#[tokio::test]
+async fn select_multi_word_cast_and_spaced_rename() {
+    let env = test_table_env();
+
+    // Multi-word SQLite type: cast(v as double precision) on the row with v=1.
+    let resp = send(
+        env.app(),
+        get(
+            "/test?select=v_big:v::double%20precision&v=eq.1",
+            &env.bearer(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(body, serde_json::json!([{"v_big": 1.0}]));
+
+    // A space after the colon: Go emits valid SQL for `s_new: s`.
+    let resp = send(
+        env.app(),
+        get("/test?select=s_new:%20s&id=eq.1", &env.bearer()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(body, serde_json::json!([{"s_new": "a"}]));
+}
+
+#[tokio::test]
+async fn uppercase_and_key_is_not_a_logical_operator() {
+    let env = test_table_env();
+    // Go's and/or key match is case-sensitive: AND.(...) is parsed as a column
+    // clause and fails with the unsupported-operator error.
+    let resp = send(env.app(), get("/test?AND=(id.eq.1)", &env.bearer())).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(body["message"], "Unsupported Operator");
+}
+
+#[tokio::test]
+async fn select_with_adapting_columns() {
+    let env = make_env(
+        &["test"],
+        "CREATE TABLE test (id INTEGER, s TEXT, d TEXT);
+         INSERT INTO test (id, s, d) VALUES (1, '1', 'a'), (2, '2', 'a'), (3, '3', 'a');",
+    );
+    let resp = send(
+        env.app(),
+        get(
+            "/test?select=id_str:id::text,s::int,d_text:d&order=id.asc",
+            &env.bearer(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(
+        body,
+        serde_json::json!([
+            {"id_str": "1", "s": 1, "d_text": "a"},
+            {"id_str": "2", "s": 2, "d_text": "a"},
+            {"id_str": "3", "s": 3, "d_text": "a"},
+        ])
+    );
+}
+
 async fn bad_request_hint(env: &TestEnv, uri: &str) -> String {
     let resp = send(env.app(), get(uri, &env.bearer())).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");

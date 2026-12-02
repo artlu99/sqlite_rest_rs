@@ -307,3 +307,88 @@ async fn on_conflict_empty_parts_fail_like_go() {
     let body = body_json(resp.into_body()).await;
     assert!(body["message"].as_str().unwrap().contains("syntax error"));
 }
+
+/// Go: `null` unmarshals into a nil map -> empty payload -> "no columns to insert".
+#[tokio::test]
+async fn null_json_body_maps_to_no_columns() {
+    let env = make_env(
+        &["test"],
+        "CREATE TABLE test (id INTEGER PRIMARY KEY, s TEXT);",
+    );
+    for method in ["POST", "PATCH"] {
+        let resp = send(env.app(), json_req(method, "/test", &env.bearer(), "null")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{method}");
+        let body = body_json(resp.into_body()).await;
+        assert_eq!(body["hint"], "no columns to insert", "{method}");
+    }
+}
+
+/// Go integration_insert_test.go NoTable: insert against a missing table is a
+/// plain 500 with SQLite's message.
+#[tokio::test]
+async fn insert_no_table_surfaces_sqlite_error() {
+    let env = make_env(&["test"], "");
+    let resp = send(
+        env.app(),
+        json_req("POST", "/test", &env.bearer(), r#"{"id":1}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp.into_body()).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("no such table: test"),
+        "{}",
+        body["message"]
+    );
+}
+
+#[tokio::test]
+async fn invalid_resolution_preference_is_400_on_post() {
+    let env = make_env(
+        &["test"],
+        "CREATE TABLE test (id INTEGER PRIMARY KEY, s TEXT);",
+    );
+    let resp = send(
+        env.app(),
+        json_req_prefer(
+            "POST",
+            "/test",
+            &env.bearer(),
+            "resolution=bogus",
+            r#"{"id":1}"#,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(body["hint"], "unsupported resolution preference: bogus");
+}
+
+/// Go surfaces raw SQLite errors as plain 500s; rusqlite's Display carries
+/// the same message text.
+#[tokio::test]
+async fn constraint_violation_surfaces_sqlite_error() {
+    let env = make_env(
+        &["test"],
+        "CREATE TABLE test (id INTEGER PRIMARY KEY, s TEXT);
+         INSERT INTO test (id, s) VALUES (1, 'a');",
+    );
+    let resp = send(
+        env.app(),
+        json_req("POST", "/test", &env.bearer(), r#"{"id":1,"s":"dup"}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp.into_body()).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("UNIQUE constraint failed: test.id"),
+        "{}",
+        body["message"]
+    );
+}

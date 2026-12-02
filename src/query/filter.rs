@@ -33,7 +33,8 @@ pub fn parse_filters_from_query(uri: &Uri) -> AppResult<Vec<CompiledParam>> {
         if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(&key)) {
             continue;
         }
-        let clause = if key.eq_ignore_ascii_case("and") || key.eq_ignore_ascii_case("or") {
+        // Go's `switch column { case "and", "or" }` is case-sensitive.
+        let clause = if key == "and" || key == "or" {
             format!("{key}({value})")
         } else {
             format!("{key}.{value}")

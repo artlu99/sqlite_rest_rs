@@ -1,7 +1,7 @@
 use crate::error::{AppResult, ServerError};
 use crate::query::CompiledQuery;
 use crate::query::filter::{decode_query_pairs, parse_filters_from_query};
-use crate::query::ident::quote_ident;
+use crate::query::ident::{quote_ident, validate_ident};
 use axum::http::{HeaderMap, Uri};
 
 #[derive(Debug, Clone, Copy)]
@@ -101,10 +101,57 @@ fn select_columns(uri: &Uri) -> AppResult<Vec<String>> {
         } else if col == "*" {
             out.push("*".to_string());
         } else {
-            out.push(quote_ident(col)?);
+            out.push(select_result_column(col)?);
         }
     }
     Ok(out)
+}
+
+/// Go `getSelectResultColumn`: `new:col::type` -> `cast("col" as TYPE) as "new"`,
+/// `new:col` -> `"col" as "new"`, `col::type` -> `cast("col" as TYPE) as "col"`.
+/// Unlike Go, every interpolated piece is validated (ident charset for names and
+/// the cast type) instead of passed through raw.
+fn select_result_column(part: &str) -> AppResult<String> {
+    let mut column = part;
+    let mut column_type = "";
+    if let Some((col, ty)) = part.split_once("::") {
+        column = col;
+        column_type = ty;
+    }
+
+    let mut target = "";
+    if let Some((new_name, col)) = column.split_once(':') {
+        target = new_name;
+        column = col;
+    }
+
+    // Go emits raw whitespace here (` s as s_new` is valid SQL); trimming
+    // before validation keeps those inputs working through quote_ident.
+    let column = quote_ident(column.trim())?;
+    let target = target.trim();
+    if column_type.is_empty() {
+        if target.is_empty() {
+            return Ok(column);
+        }
+        Ok(format!("{column} as {}", quote_ident(target)?))
+    } else {
+        // Multi-word SQLite types (e.g. "double precision") are allowed; each
+        // whitespace-separated token must be a plain identifier.
+        let mut ty = String::new();
+        for token in column_type.split_whitespace() {
+            validate_ident(token)?;
+            if !ty.is_empty() {
+                ty.push(' ');
+            }
+            ty.push_str(token);
+        }
+        let target = if target.is_empty() {
+            column.clone()
+        } else {
+            quote_ident(target)?
+        };
+        Ok(format!("cast({column} as {ty}) as {target}"))
+    }
 }
 
 fn order_clauses(uri: &Uri) -> AppResult<Vec<String>> {
@@ -318,6 +365,40 @@ mod tests {
             err.message,
             "strconv.ParseInt: parsing \"99999999999999999999\": value out of range"
         );
+    }
+
+    #[test]
+    fn select_rename_and_cast_match_go() {
+        let uri: Uri = "/t?select=id_str:id::text,s::int,d_text:d".parse().unwrap();
+        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
+        assert_eq!(
+            q.sql,
+            "select cast(\"id\" as text) as \"id_str\", cast(\"s\" as int) as \"s\", \"d\" as \"d_text\" from \"t\""
+        );
+
+        for bad in [
+            "s::(select%201)",
+            "s::text--",
+            "x--:id",
+            "s::text%20dr%2Fop",
+        ] {
+            let uri: Uri = format!("/t?select={bad}").parse().unwrap();
+            let err = compile_select("t", &uri, &HeaderMap::new()).unwrap_err();
+            assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        // Multi-word types are allowed (Go parity: `cast(s as double precision)`
+        // is valid SQLite); junk keyword pairs merely fail to prepare like Go.
+        let uri: Uri = "/t?select=s::double%20precision".parse().unwrap();
+        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
+        assert_eq!(
+            q.sql,
+            "select cast(\"s\" as double precision) as \"s\" from \"t\""
+        );
+
+        let uri: Uri = "/t?select=s::text%20drop".parse().unwrap();
+        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
+        assert_eq!(q.sql, "select cast(\"s\" as text drop) as \"s\" from \"t\"");
     }
 
     #[test]
