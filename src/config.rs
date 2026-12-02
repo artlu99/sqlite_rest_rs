@@ -32,6 +32,11 @@ pub struct ServeConfig {
     #[arg(long)]
     pub auth_disabled: bool,
 
+    /// Allowed CORS origins (comma-separated). Omit to disable CORS entirely;
+    /// use '*' to allow any origin.
+    #[arg(long = "cors-origin", value_delimiter = ',', num_args = 0..)]
+    pub cors_origin: Vec<String>,
+
     /// Table or view names that are accessible (read & write)
     #[arg(long = "security-allow-table", value_delimiter = ',', num_args = 0..)]
     pub security_allow_table: Vec<String>,

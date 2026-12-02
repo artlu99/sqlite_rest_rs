@@ -43,17 +43,11 @@ pub fn compile_insert(
             let conflict_clause = if conflict_cols.is_empty() {
                 String::new()
             } else {
-                // Empty parts pass through verbatim like Go: the SQL fails to
-                // prepare and surfaces SQLite's syntax error as a 500.
                 format!(
                     " ({})",
                     conflict_cols
                         .iter()
-                        .map(|c| if c.is_empty() {
-                            Ok(String::new())
-                        } else {
-                            quote_ident(c)
-                        })
+                        .map(|c| quote_ident(c))
                         .collect::<AppResult<Vec<_>>>()?
                         .join(", ")
                 )

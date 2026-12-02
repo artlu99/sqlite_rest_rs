@@ -111,6 +111,56 @@ async fn server_header_present_on_errors_and_success() {
         err.headers().get("Server").unwrap(),
         HeaderValue::from_str(&format!("sqlite-rest/{}", env!("CARGO_PKG_VERSION"))).unwrap()
     );
+
+    // Every response carries nosniff, success and error alike.
+    assert_eq!(
+        ok.headers().get("X-Content-Type-Options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        err.headers().get("X-Content-Type-Options").unwrap(),
+        "nosniff"
+    );
+}
+
+/// CORS is opt-in: no origin is allowed unless `--cors-origin` is configured,
+/// and configured origins are matched explicitly.
+#[tokio::test]
+async fn cors_origins_are_restricted() {
+    let env = books_env(&["books"]);
+    let auth = env.bearer();
+
+    let with_origin = |app: axum::Router, origin: &str| {
+        let app = app.clone();
+        let origin = origin.to_string();
+        let auth = auth.clone();
+        async move {
+            send(
+                app,
+                Request::builder()
+                    .uri("/books")
+                    .header("Authorization", auth)
+                    .header("Origin", origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+        }
+    };
+
+    // Default: no CORS layer, no header even with an Origin present.
+    let resp = with_origin(env.app(), "http://good.example").await;
+    assert!(resp.headers().get("Access-Control-Allow-Origin").is_none());
+
+    // Configured origin is allowed; an unlisted one is not.
+    let app = env.app_with_cors(&["http://good.example"]);
+    let resp = with_origin(app.clone(), "http://good.example").await;
+    assert_eq!(
+        resp.headers().get("Access-Control-Allow-Origin").unwrap(),
+        "http://good.example"
+    );
+    let resp = with_origin(app, "http://evil.example").await;
+    assert!(resp.headers().get("Access-Control-Allow-Origin").is_none());
 }
 
 /// Tokens issued by an identity provider carry an `aud` claim. No audience is
@@ -119,8 +169,8 @@ async fn server_header_present_on_errors_and_success() {
 async fn token_with_audience_claim_is_accepted() {
     let env = books_env(&["books"]);
     for claims in [
-        serde_json::json!({"sub": "u1", "aud": "my-api"}),
-        serde_json::json!({"aud": ["my-api", "other"]}),
+        serde_json::json!({"sub": "u1", "aud": "my-api", "exp": now_plus(3600)}),
+        serde_json::json!({"aud": ["my-api", "other"], "exp": now_plus(3600)}),
     ] {
         let auth = format!("Bearer {}", env.mint(&claims));
         let resp = send(env.app(), get("/books", &auth)).await;
@@ -185,7 +235,7 @@ async fn rejection_hints_are_short_and_stable() {
 #[tokio::test]
 async fn all_hmac_algorithms_are_accepted() {
     let env = books_env(&["books"]);
-    let claims = serde_json::json!({"sub": "u1"});
+    let claims = serde_json::json!({"sub": "u1", "exp": now_plus(3600)});
     for algorithm in [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
         let auth = format!("Bearer {}", env.mint_with(algorithm, &claims));
         let resp = send(env.app(), get("/books", &auth)).await;
@@ -206,6 +256,40 @@ async fn empty_token_file_fails_closed() {
     let body = body_json(resp.into_body()).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(body["message"], "auth token file is empty");
+}
+
+/// A token without `exp` is rejected: unexpiring tokens are a security risk.
+#[tokio::test]
+async fn token_without_exp_is_rejected() {
+    let env = books_env(&["books"]);
+    let auth = format!("Bearer {}", env.mint(&serde_json::json!({"sub": "u1"})));
+    let resp = send(env.app(), get("/books", &auth)).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(body["hint"], "token is missing exp claim");
+}
+
+/// Tokens expiring more than one year out are refused, bounding the lifetime
+/// of a stolen token.
+#[tokio::test]
+async fn token_expiring_beyond_one_year_is_rejected() {
+    let env = books_env(&["books"]);
+    let auth = format!(
+        "Bearer {}",
+        env.mint(&serde_json::json!({"exp": now_plus(366 * 24 * 3600)}))
+    );
+    let resp = send(env.app(), get("/books", &auth)).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(body["hint"], "token expiry exceeds the one-year maximum");
+
+    // Just inside the limit is accepted.
+    let auth = format!(
+        "Bearer {}",
+        env.mint(&serde_json::json!({"exp": now_plus(364 * 24 * 3600)}))
+    );
+    let resp = send(env.app(), get("/books", &auth)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 /// A token file that cannot be read is the server's fault, not the client's.

@@ -6,12 +6,20 @@ use axum::response::Response;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::Deserialize;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Deserialize)]
-struct Claims {}
+struct Claims {
+    exp: Option<i64>,
+}
 
 /// Tolerance when checking `exp`/`nbf`, for clock skew between issuer and server.
 pub const JWT_LEEWAY_SECONDS: u64 = 60;
+
+/// Maximum lifetime of an accepted token: one year. Tokens without an `exp`
+/// claim are rejected; tokens expiring further out than this are also rejected,
+/// so a stolen token cannot grant indefinite access.
+pub const MAX_TOKEN_LIFETIME_SECONDS: i64 = 365 * 24 * 60 * 60;
 
 pub async fn require_jwt(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
@@ -61,8 +69,23 @@ pub async fn require_jwt(
     // rejects every token that carries an `aud` claim (IdP-issued tokens do).
     validation.validate_aud = false;
 
-    decode::<Claims>(token, &DecodingKey::from_secret(&secret), &validation)
+    let token_data = decode::<Claims>(token, &DecodingKey::from_secret(&secret), &validation)
         .map_err(|err| ServerError::unauthorized(jwt_error_hint(&err)))?;
+
+    // A token without `exp` never expires — reject it. A token expiring more
+    // than a year out is also refused, so a stolen token has a bounded life.
+    let Some(exp) = token_data.claims.exp else {
+        return Err(ServerError::unauthorized("token is missing exp claim"));
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    if exp > now.saturating_add(MAX_TOKEN_LIFETIME_SECONDS) {
+        return Err(ServerError::unauthorized(
+            "token expiry exceeds the one-year maximum",
+        ));
+    }
 
     Ok(next.run(req).await)
 }

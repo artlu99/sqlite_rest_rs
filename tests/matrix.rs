@@ -127,26 +127,39 @@ async fn token_claims_matrix() {
 
     #[allow(clippy::type_complexity)]
     let cases: Vec<(&str, Value, StatusCode)> = vec![
-        ("minimal", json!({"sub": "u1"}), StatusCode::OK),
-        ("no claims at all", json!({}), StatusCode::OK),
+        (
+            "minimal",
+            json!({"sub": "u1", "exp": later}),
+            StatusCode::OK,
+        ),
+        ("no exp", json!({"sub": "u1"}), StatusCode::UNAUTHORIZED),
+        (
+            "exp beyond one year",
+            json!({"exp": later + 366 * 24 * 3600}),
+            StatusCode::UNAUTHORIZED,
+        ),
         (
             "audience",
-            json!({"sub": "u1", "aud": "api"}),
+            json!({"sub": "u1", "aud": "api", "exp": later}),
             StatusCode::OK,
         ),
         (
             "audience list",
-            json!({"aud": ["api", "other"]}),
+            json!({"aud": ["api", "other"], "exp": later}),
             StatusCode::OK,
         ),
         (
             "issuer + misc claims",
-            json!({"iss": "https://idp.example", "jti": "a1", "email": "u@x", "admin": true}),
+            json!({"iss": "https://idp.example", "jti": "a1", "email": "u@x", "admin": true, "exp": later}),
             StatusCode::OK,
         ),
         ("exp in the future", json!({"exp": later}), StatusCode::OK),
-        ("nbf in the past", json!({"nbf": earlier}), StatusCode::OK),
-        ("iat now", json!({"iat": now}), StatusCode::OK),
+        (
+            "nbf in the past",
+            json!({"nbf": earlier, "exp": later}),
+            StatusCode::OK,
+        ),
+        ("iat now", json!({"iat": now, "exp": later}), StatusCode::OK),
         (
             "expired beyond leeway",
             json!({"exp": earlier}),
@@ -154,7 +167,7 @@ async fn token_claims_matrix() {
         ),
         (
             "not valid yet beyond leeway",
-            json!({"nbf": later}),
+            json!({"nbf": later, "exp": later}),
             StatusCode::UNAUTHORIZED,
         ),
         (
@@ -173,6 +186,10 @@ async fn token_claims_matrix() {
         match name {
             "expired beyond leeway" => assert_eq!(body["hint"], "token has expired"),
             "not valid yet beyond leeway" => assert_eq!(body["hint"], "token is not valid yet"),
+            "no exp" => assert_eq!(body["hint"], "token is missing exp claim"),
+            "exp beyond one year" => {
+                assert_eq!(body["hint"], "token expiry exceeds the one-year maximum")
+            }
             _ => {}
         }
     }

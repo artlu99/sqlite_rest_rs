@@ -64,7 +64,7 @@ impl Db {
     pub fn query_maps(&self, compiled: &CompiledQuery) -> AppResult<Vec<Map<String, JsonValue>>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(&compiled.sql).map_err(db_error)?;
-        let column_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let column_names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
 
         let mut rows = stmt
             .query(params_from_iter(compiled.params.iter().cloned()))

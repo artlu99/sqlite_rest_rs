@@ -70,12 +70,17 @@ pub fn build_app(config: ServeConfig) -> AppResult<App> {
     });
 
     let addr = parse_addr(&config.http_addr)?;
-    let router = api_router(state, config.verbose);
+    let router = api_router(state, config.verbose, &config.cors_origin);
     Ok(App { router, addr })
 }
 
 pub fn build_test_app(state: Arc<AppState>) -> Router {
-    api_router(state, false)
+    api_router(state, false, &[])
+}
+
+/// Like `build_test_app`, but with CORS origins for tests of the CORS layer.
+pub fn build_test_app_with_cors(state: Arc<AppState>, cors_origins: &[String]) -> Router {
+    api_router(state, false, cors_origins)
 }
 
 /// Fail fast on a token file that would make authentication meaningless. A
@@ -87,7 +92,22 @@ fn check_token_file(path: &FsPath) -> AppResult<()> {
             "--auth-token-file {} is empty: an empty secret lets anyone mint tokens",
             path.display()
         ))),
-        Ok(_) => Ok(()),
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let mode = meta.mode();
+                if mode & 0o077 != 0 {
+                    return Err(ServerError::internal(format!(
+                        "--auth-token-file {} is group/world-readable (mode {:o}): \
+                         chmod 600 it so other local users cannot mint tokens",
+                        path.display(),
+                        mode & 0o777
+                    )));
+                }
+            }
+            Ok(())
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             Err(ServerError::internal(format!(
                 "--auth-token-file {} does not exist: requests cannot be authenticated until it is provisioned",
@@ -105,7 +125,7 @@ fn check_token_file(path: &FsPath) -> AppResult<()> {
 /// than a feature limit: set far above any realistic payload.
 pub const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
 
-fn api_router(state: Arc<AppState>, verbose: bool) -> Router {
+fn api_router(state: Arc<AppState>, verbose: bool, cors_origins: &[String]) -> Router {
     let table_routes = Router::new()
         .route(
             "/{table}",
@@ -124,8 +144,20 @@ fn api_router(state: Arc<AppState>, verbose: bool) -> Router {
     let mut router = Router::new()
         .merge(table_routes)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(CorsLayer::permissive())
         .with_state(state);
+
+    if !cors_origins.is_empty() {
+        let cors = if cors_origins.iter().any(|o| o == "*") {
+            CorsLayer::permissive()
+        } else {
+            let origins: Vec<HeaderValue> = cors_origins
+                .iter()
+                .filter_map(|o| HeaderValue::from_str(o).ok())
+                .collect();
+            CorsLayer::new().allow_origin(origins)
+        };
+        router = router.layer(cors);
+    }
 
     if verbose {
         router = router.layer(TraceLayer::new_for_http());
@@ -179,6 +211,16 @@ pub(crate) fn server_header() -> HeaderValue {
         .expect("server header is valid ASCII")
 }
 
+/// Security headers added to every response, success and error alike.
+/// `nosniff` prevents a browser from interpreting a JSON response as HTML.
+pub(crate) fn security_headers(headers: &mut HeaderMap) {
+    headers.insert(header::SERVER, server_header());
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+}
+
 fn parse_addr(raw: &str) -> AppResult<SocketAddr> {
     // Go default ":8080" means all interfaces; normalize for Rust SocketAddr.
     let normalized = if let Some(port) = raw.strip_prefix(':') {
@@ -209,7 +251,7 @@ async fn handle_select(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    response_headers.insert(header::SERVER, server_header());
+    security_headers(&mut response_headers);
 
     let mut status = StatusCode::OK;
     let mut total = "*".to_string();
@@ -356,13 +398,13 @@ fn ensure_json_content_type(headers: &HeaderMap) -> AppResult<()> {
 
 fn empty_status(status: StatusCode) -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(header::SERVER, server_header());
+    security_headers(&mut headers);
     (status, headers).into_response()
 }
 
 fn json_status(status: StatusCode, body: impl serde::Serialize) -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(header::SERVER, server_header());
+    security_headers(&mut headers);
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),

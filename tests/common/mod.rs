@@ -7,7 +7,7 @@ use http_body_util::BodyExt;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use sqlite_rest_rs::db::Db;
-use sqlite_rest_rs::routes::build_test_app;
+use sqlite_rest_rs::routes::{build_test_app, build_test_app_with_cors};
 use sqlite_rest_rs::state::AppState;
 use sqlite_rest_rs::token_cache::TokenFileCache;
 use std::collections::HashSet;
@@ -18,6 +18,16 @@ use tower::ServiceExt;
 #[derive(Serialize)]
 struct Claims {
     sub: String,
+    exp: i64,
+}
+
+/// Unix timestamp `seconds` from now, for minting valid test tokens.
+pub fn now_plus(seconds: i64) -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + seconds
 }
 
 pub struct TestEnv {
@@ -31,6 +41,13 @@ impl TestEnv {
         build_test_app(self.state.clone())
     }
 
+    pub fn app_with_cors(&self, origins: &[&str]) -> Router {
+        build_test_app_with_cors(
+            self.state.clone(),
+            &origins.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+        )
+    }
+
     pub fn bearer(&self) -> String {
         format!("Bearer {}", self.token)
     }
@@ -38,7 +55,10 @@ impl TestEnv {
     pub fn mint_token_for_secret(&self, secret: &[u8]) -> String {
         encode(
             &Header::new(Algorithm::HS256),
-            &Claims { sub: "test".into() },
+            &Claims {
+                sub: "test".into(),
+                exp: now_plus(3600),
+            },
             &EncodingKey::from_secret(secret),
         )
         .unwrap()
@@ -97,7 +117,10 @@ pub fn make_env(allow: &[&str], schema_sql: &str) -> TestEnv {
 
     let token = encode(
         &Header::new(Algorithm::HS256),
-        &Claims { sub: "test".into() },
+        &Claims {
+            sub: "test".into(),
+            exp: now_plus(3600),
+        },
         &EncodingKey::from_secret(&secret),
     )
     .unwrap();

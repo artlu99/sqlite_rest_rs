@@ -232,6 +232,39 @@ fn read_only_uri_starts_and_serves_reads_only() {
     assert!(status.starts_with("HTTP/1.1 500"), "{status}");
 }
 
+/// A token file readable by group or other local users would let them mint
+/// tokens; refuse to start until it is chmod 600.
+#[test]
+#[cfg(unix)]
+fn world_readable_token_file_is_refused_at_startup() {
+    let (_dir, _token, token_file) = credentials();
+    std::fs::write(&token_file, b"topsecret").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let output = Command::new(BIN)
+        .args([
+            "serve",
+            "--db-dsn",
+            "unused.db",
+            "--auth-token-file",
+            token_file.to_str().unwrap(),
+            "--security-allow-table",
+            "test",
+            "--http-addr",
+            "127.0.0.1:0",
+        ])
+        .current_dir(tempfile::tempdir().unwrap().path())
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("group/world-readable"), "{err}");
+}
+
 /// An empty token file would make every token forgeable; refuse to start.
 #[test]
 fn empty_token_file_is_refused_at_startup() {

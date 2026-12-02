@@ -41,6 +41,7 @@ curl -s -H "Authorization: Bearer $AUTH_TOKEN" 'http://127.0.0.1:8080/books?pric
 | `--auth-token-file` | required unless `--auth-disabled` | HMAC secret for HS256/384/512 JWT; hot-reloaded on mtime change |
 | `--auth-disabled` | off | disable JWT auth entirely — local testing only, mutually exclusive with `--auth-token-file` |
 | `--security-allow-table` | empty (deny all) | comma-separated tables/views |
+| `--cors-origin` | empty (CORS off) | comma-separated allowed origins, or `*` for any |
 
 `--db-dsn` takes a plain path (`./bookstore.sqlite3`; the file is created if
 missing) or a SQLite URI for open-time options, for example
@@ -56,26 +57,45 @@ Requests carry `Authorization: Bearer <jwt>`, signed (HS256, HS384 or HS512)
 with the secret in the token file. The file's raw bytes are the key — create it
 without a trailing newline (`printf 'topsecret' > test.token`).
 
-An empty token file is refused at startup: an empty secret would let anyone
-mint tokens. A missing one is also refused at startup — it must be provisioned
-before the server can authenticate any request.
+**The token file must be private.** On Unix, a file readable by group or other
+users (`mode & 0o077`) is refused at startup with an error — `chmod 600` it.
+An empty or missing token file is also a fatal startup error. These checks
+are deliberate: an exposed secret lets any local user mint tokens.
 
-Validation is deliberately permissive about *which* claims a token carries and
-strict about the ones it does carry:
+### Token validity policy
 
-- No claim is mandatory. A token with only `sub` — or no claims at all — is
-  accepted, so long-lived static API tokens work.
-- `exp` and `nbf` are honoured when present, with 60 seconds of leeway for clock
-  skew. Expired or not-yet-valid tokens get `401`.
+> **⚠ Every token must carry an `exp` claim, and it must be no more than one
+> year in the future. Tokens without `exp`, or expiring further out than one
+> year, are rejected with `401`.** This bounds the damage of a stolen token and
+> forces an annual rotation cadence. Treat token rotation as a mandatory
+> operational duty: re-issue every token at least once a year, and revoke the
+> old secret by rewriting the token file (it is hot-reloaded on mtime change).
+
+- `exp` is **required**; `nbf` is honoured when present. Both get 60 seconds of
+  leeway for clock skew. Expired or not-yet-valid tokens get `401`.
 - `aud`, `iss` and `sub` are not compared against anything (no expected values
   are configured), so tokens issued by an identity provider are accepted as long
   as the signature and validity window check out.
+
+## TLS and network exposure
+
+The server speaks **plain HTTP only** — no TLS termination is built in. It binds
+to `127.0.0.1` by default, which keeps tokens off the network. If you pass
+`--http-addr 0.0.0.0:8080` (or any non-loopback address), put the server behind
+a TLS-terminating reverse proxy (nginx, Caddy, etc.) before using it over an
+untrusted network. Without TLS, every bearer token travels in cleartext.
+
+CORS is **off by default** — no `Access-Control-Allow-Origin` header is emitted
+unless `--cors-origin` is given. List specific origins; use `*` only if you
+understand that any website can then read responses from the API.
+
+Every response carries `X-Content-Type-Options: nosniff`.
 
 ## Foreign keys
 
 Foreign key constraints are **enforced** (`PRAGMA foreign_keys = ON`): an insert
 or update that references a missing row, or a delete that would orphan one, is
-rejected with `500 {"message":"FOREIGN KEY constraint failed"}`. The whole
+rejected with `400 {"message":"FOREIGN KEY constraint failed"}`. The whole
 statement is rejected, so a batch with one dangling row inserts nothing.
 Schemas without foreign keys are unaffected.
 
@@ -194,7 +214,10 @@ and `Content-Range` uses saturating arithmetic rather than Go's int64 wrapping.
 ```bash
 cargo test          # full suite; green is the success gate
 cargo fmt --check && cargo clippy --all-targets -- -D warnings
+cargo audit         # dependency vulnerability scan (also gated in CI)
 ```
+
+Requires Rust 1.89 or newer (MSRV set by `rusqlite` 0.41).
 
 ## License
 
