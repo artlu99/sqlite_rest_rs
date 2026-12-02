@@ -13,8 +13,12 @@ use std::path::PathBuf;
 )]
 pub struct ServeConfig {
     /// Server listen address
-    #[arg(long, default_value = "0.0.0.0:8080")]
+    #[arg(long, default_value = "127.0.0.1:8080")]
     pub http_addr: String,
+
+    /// Log every request with the HTTP trace layer.
+    #[arg(long, default_value = "false")]
+    pub verbose: bool,
 
     /// SQLite database file, or a SQLite `file:` URI (e.g. `file:books.db?mode=ro`)
     #[arg(long)]

@@ -35,7 +35,8 @@ curl -s -H "Authorization: Bearer $AUTH_TOKEN" 'http://127.0.0.1:8080/books?pric
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--http-addr` | `0.0.0.0:8080` | listen address |
+| `--http-addr` | `127.0.0.1:8080` | listen address |
+| `--verbose` | off | log every request with the HTTP trace layer |
 | `--db-dsn` | required | SQLite database file, or a SQLite `file:` URI (see below) |
 | `--auth-token-file` | required unless `--auth-disabled` | HMAC secret for HS256/384/512 JWT; hot-reloaded on mtime change |
 | `--auth-disabled` | off | disable JWT auth entirely — local testing only, mutually exclusive with `--auth-token-file` |
@@ -56,8 +57,8 @@ with the secret in the token file. The file's raw bytes are the key — create i
 without a trailing newline (`printf 'topsecret' > test.token`).
 
 An empty token file is refused at startup: an empty secret would let anyone
-mint tokens. A missing one is only warned about — it may be provisioned after
-start — and requests fail with `500` until it exists.
+mint tokens. A missing one is also refused at startup — it must be provisioned
+before the server can authenticate any request.
 
 Validation is deliberately permissive about *which* claims a token carries and
 strict about the ones it does carry:
@@ -117,9 +118,10 @@ Values are always bound as parameters; table and column names are validated
   and `not.` prefixes; deeper queries get `400 query nesting is too deep`.
 - **Request bodies are capped** at 100 MiB; larger payloads get
   `413 {"message":"Payload Too Large"}`. (Bodies are held in memory.)
-- **Error messages name the problem, not the statement.** SQLite's own message
-  is returned as-is (`no such column: price`, `UNIQUE constraint failed:
-  books.id`, `FOREIGN KEY constraint failed`); the compiled SQL is never echoed.
+- **Client errors are `400`, not `500`.** Unknown columns, bad identifiers,
+  constraint violations (foreign-key / unique / check), and invalid integers all
+  return `400 Bad Request` with SQLite's message text. Only genuine server
+  faults (locking, I/O, disk) return `500`. The compiled SQL is never echoed.
 - **Values keep their SQLite type.** Writes bind JSON numbers as integers or
   reals, strings as text, `null` as NULL, and nested objects/arrays as JSON
   text. Reads return integers, reals, text, NULL, and BLOBs as base64 strings;
@@ -164,12 +166,9 @@ This server started as a rewrite of [b4fun/sqlite-rest](https://github.com/b4fun
 and keeps its request shapes. Where it differs on purpose:
 
 - **`Prefer: return=representation` is honored** on POST/PATCH/PUT/DELETE via
-  SQLite `RETURNING`; Go ignores it. Because Go never parses `Prefer` on
-  PATCH/PUT/DELETE at all, Rust also *ignores invalid preference values* on
-  those routes (Go: silent 202/200) and ignores unknown `return=` values
-  everywhere (Go has no `return=` handling; unknown `count=`/`resolution=`
-  values still answer `400` on GET/POST, with the raw value casing kept in
-  the hint).
+  SQLite `RETURNING`; Go ignores it. `Prefer` is parsed strictly on all routes:
+  unknown `count=`/`resolution=` values answer `400` everywhere, not just on
+  GET/POST.
 - **Foreign keys are enforced** (see above); Go leaves them off, so a schema
   that only worked because constraints were ignored will start rejecting
   writes.
@@ -184,11 +183,11 @@ and keeps its request shapes. Where it differs on purpose:
 - **Errors are `application/json` without a trailing newline**; Go answers
   every error as sniffed `text/plain` and ends every JSON body with `\n`.
 - **`HEAD` is served** like `GET` (without a body); Go answers `405`.
+- **The server binds to `127.0.0.1` by default** (loopback only), since it is a
+  single-user tool. Use `--http-addr 0.0.0.0:8080` to listen on all interfaces.
 
-Everything else — status codes, error JSON, strconv-style `500` texts, `415`
-on malformed JSON bodies, `net/url`-style pair dropping (`;` segments,
-invalid escapes), int64-wrapped `Content-Range`, empty-value param semantics,
-the `expect to specifiy` typo — is matched to the Go server.
+Error messages use plain Rust text rather than Go's `strconv.ParseInt` wording,
+and `Content-Range` uses saturating arithmetic rather than Go's int64 wrapping.
 
 ## Development
 

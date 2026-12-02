@@ -246,8 +246,7 @@ async fn prefer_strict_values_match_go() {
     let resp = send(env.app(), req("return=bogus")).await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Go parses Prefer only after the select has run, so an invalid query
-    // wins when both are bad.
+    // An invalid query wins when both query and Prefer are bad.
     let resp = send(
         env.app(),
         Request::builder()
@@ -258,12 +257,9 @@ async fn prefer_strict_values_match_go() {
             .unwrap(),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp.into_body()).await;
-    assert_eq!(
-        body["message"],
-        "strconv.ParseInt: parsing \"abc\": invalid syntax"
-    );
+    assert_eq!(body["hint"], "invalid integer \"abc\": invalid syntax");
 }
 
 #[tokio::test]
@@ -458,21 +454,18 @@ async fn empty_query_param_values_are_ignored() {
 }
 
 #[tokio::test]
-async fn invalid_limit_offset_range_match_go_error_mapping() {
+async fn invalid_limit_offset_range_return_400() {
     let env = test_table_env();
     let auth = env.bearer();
 
     let resp = send(env.app(), get("/test?limit=abc", &auth)).await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp.into_body()).await;
-    assert_eq!(
-        body["message"],
-        "strconv.ParseInt: parsing \"abc\": invalid syntax"
-    );
-    assert!(body.get("hint").is_none());
+    assert_eq!(body["hint"], "invalid integer \"abc\": invalid syntax");
+    assert!(body.get("message").is_some());
 
     let resp = send(env.app(), get("/test?limit=1&offset=xyz", &auth)).await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     let ranged = |range: &str| {
         Request::builder()
@@ -483,16 +476,13 @@ async fn invalid_limit_offset_range_match_go_error_mapping() {
             .unwrap()
     };
     let resp = send(env.app(), ranged("x-5")).await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp.into_body()).await;
-    assert_eq!(
-        body["message"],
-        "strconv.ParseInt: parsing \"x\": invalid syntax"
-    );
+    assert_eq!(body["hint"], "invalid integer \"x\": invalid syntax");
 
-    // Go panics on a dash-less Range header; we return a plain 500 instead.
+    // A dash-less Range header is a client error, not a server panic.
     let resp = send(env.app(), ranged("5")).await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -514,7 +504,7 @@ async fn negative_limit_content_range_is_unbound() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-/3");
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-*/3");
 }
 
 #[tokio::test]
@@ -541,16 +531,6 @@ async fn blob_columns_serialize_as_base64() {
     );
 }
 
-async fn internal_error_message(env: &TestEnv, uri: &str) -> String {
-    let resp = send(env.app(), get(uri, &env.bearer())).await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
-    let body = body_json(resp.into_body()).await;
-    body["message"]
-        .as_str()
-        .expect("message present")
-        .to_string()
-}
-
 #[tokio::test]
 async fn go_edge_case_semantics() {
     let env = test_table_env();
@@ -562,15 +542,15 @@ async fn go_edge_case_semantics() {
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");
     }
 
-    // Empty parts pass through and SQLite surfaces a syntax error (Go 500).
+    // Empty parts are rejected as client errors (400).
     for uri in [
         "/test?select=,",
         "/test?select=%20",
         "/test?select=id,,s",
         "/test?order=,",
     ] {
-        let msg = internal_error_message(&env, uri).await;
-        assert!(msg.contains("syntax error"), "{uri}: {msg}");
+        let resp = send(env.app(), get(uri, &auth)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
     }
 
     // An empty direction slot compiles to plain column ordering (Go 200).
@@ -586,34 +566,34 @@ async fn go_edge_case_semantics() {
     .await;
     assert_eq!(all, serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}]));
 
-    // Invalid percent escapes / ';' keys drop the pair, like net/url ParseQuery.
-    let all = body_json(
-        send(env.app(), get("/test?select=id&limit=%", &auth))
-            .await
-            .into_body(),
-    )
-    .await;
-    assert_eq!(all, serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}]));
+    // `limit=%` is not a valid integer, so it is rejected as a 400 (the
+    // `form_urlencoded` crate passes `%` through rather than dropping it).
+    let resp = send(env.app(), get("/test?select=id&limit=%", &auth)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-    let filtered = body_json(
-        send(env.app(), get("/test?select=id&id=eq.1&x=a;b", &auth))
-            .await
-            .into_body(),
-    )
-    .await;
-    assert_eq!(filtered, serde_json::json!([{"id": 1}]));
+    // `;` is no longer a pair separator (the `form_urlencoded` crate follows
+    // the URL-encoded spec), so `x=a;b` is one pair and is rejected as a bad
+    // filter clause.
+    let resp = send(env.app(), get("/test?select=id&id=eq.1&x=a;b", &auth)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
-async fn strconv_sign_and_overflow_message_parity() {
+async fn invalid_integer_limit_returns_400() {
     let env = test_table_env();
+    let auth = env.bearer();
+
+    let resp = send(env.app(), get("/test?limit=-", &auth)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(body["hint"], "invalid integer \"-\": invalid syntax");
+
+    let resp = send(env.app(), get("/test?limit=%2B99999999999999999999", &auth)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp.into_body()).await;
     assert_eq!(
-        internal_error_message(&env, "/test?limit=-").await,
-        "strconv.ParseInt: parsing \"-\": invalid syntax"
-    );
-    assert_eq!(
-        internal_error_message(&env, "/test?limit=%2B99999999999999999999").await,
-        "strconv.ParseInt: parsing \"+99999999999999999999\": value out of range"
+        body["hint"],
+        "invalid integer \"+99999999999999999999\": value out of range"
     );
 }
 
@@ -640,7 +620,7 @@ async fn range_and_content_range_wrap_like_go() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-/*");
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-*/*");
     let rows = body_json(resp.into_body()).await;
     assert_eq!(rows, serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}]));
 
@@ -659,7 +639,7 @@ async fn range_and_content_range_wrap_like_go() {
     assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
         resp.headers().get("Content-Range").unwrap(),
-        "9223372036854775806-9223372036854775807/3"
+        "9223372036854775806-9223372036854775806/3"
     );
 }
 

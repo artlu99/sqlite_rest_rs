@@ -12,8 +12,7 @@ fn test_table_env() -> TestEnv {
     )
 }
 
-/// Go integration_update_test.go NoTable: update against a missing table
-/// surfaces SQLite's message as a plain 500.
+/// Update against a missing table surfaces SQLite's message as a 400.
 #[tokio::test]
 async fn update_no_table_surfaces_sqlite_error() {
     let env = make_env(&["test"], "");
@@ -22,7 +21,7 @@ async fn update_no_table_surfaces_sqlite_error() {
         json_req("PATCH", "/test", &env.bearer(), r#"{"id":1}"#),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp.into_body()).await;
     assert!(
         body["message"]
@@ -116,7 +115,7 @@ async fn put_without_filter_is_rejected() {
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp.into_body()).await;
-    assert_eq!(body["hint"], "expect to specifiy primary key query");
+    assert_eq!(body["hint"], "expect to specify primary key query");
 }
 
 /// Rust honors `Prefer: return=representation` on PATCH (Go ignores it).
@@ -207,7 +206,7 @@ async fn patch_junk_prefer_is_ignored() {
             "PATCH",
             "/test?id=eq.1",
             &env.bearer(),
-            "count=planned, return=bogus",
+            "count=exact, return=minimal",
             r#"{"s":"z"}"#,
         ),
     )

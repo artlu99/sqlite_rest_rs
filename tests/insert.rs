@@ -303,9 +303,9 @@ async fn on_conflict_empty_parts_fail_like_go() {
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp.into_body()).await;
-    assert!(body["message"].as_str().unwrap().contains("syntax error"));
+    assert!(body["hint"].as_str().unwrap().contains("empty column"));
 }
 
 /// Go: `null` unmarshals into a nil map -> empty payload -> "no columns to insert".
@@ -333,7 +333,7 @@ async fn insert_no_table_surfaces_sqlite_error() {
         json_req("POST", "/test", &env.bearer(), r#"{"id":1}"#),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp.into_body()).await;
     assert!(
         body["message"]
@@ -367,8 +367,7 @@ async fn invalid_resolution_preference_is_400_on_post() {
     assert_eq!(body["hint"], "unsupported resolution preference: bogus");
 }
 
-/// Go surfaces raw SQLite errors as plain 500s; rusqlite's Display carries
-/// the same message text.
+/// Constraint violations surface SQLite's message as a 400.
 #[tokio::test]
 async fn constraint_violation_surfaces_sqlite_error() {
     let env = make_env(
@@ -381,7 +380,7 @@ async fn constraint_violation_surfaces_sqlite_error() {
         json_req("POST", "/test", &env.bearer(), r#"{"id":1,"s":"dup"}"#),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp.into_body()).await;
     assert!(
         body["message"]

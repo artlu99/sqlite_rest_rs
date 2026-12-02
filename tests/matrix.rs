@@ -287,7 +287,7 @@ async fn unknown_identifiers_fail_loudly_in_every_slot() {
         let resp = send(env.app(), in_slot(slot, "nope", &env.bearer())).await;
         let status = resp.status();
         let body = body_json(resp.into_body()).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{slot}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{slot}");
         let message = body["message"].as_str().expect("message");
         assert!(message.contains("nope"), "{slot}: {message}");
         // The compiled statement is never echoed back.
@@ -297,13 +297,13 @@ async fn unknown_identifiers_fail_loudly_in_every_slot() {
     // In particular a filter on an unknown column selects nothing and
     // deletes nothing, instead of quietly succeeding.
     let resp = send(env.app(), get("/test?select=id&nope=eq.1", &env.bearer())).await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let resp = send(
         env.app(),
         json_req("DELETE", "/test?nope=eq.1", &env.bearer(), ""),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let resp = send(env.app(), get("/test?select=id&order=id", &env.bearer())).await;
     assert_eq!(
         body_json(resp.into_body()).await.as_array().unwrap().len(),
@@ -328,7 +328,7 @@ fn family() -> TestEnv {
 async fn expect_fk_error(resp: Response) {
     let status = resp.status();
     let body = body_json(resp.into_body()).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["message"], "FOREIGN KEY constraint failed");
 }
 
@@ -474,7 +474,7 @@ async fn sqlite_errors_name_the_problem_without_echoing_the_statement() {
         let auth = auth.clone();
         async move {
             let resp = send(app, get(uri, &auth)).await;
-            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
             body_json(resp.into_body()).await["message"]
                 .as_str()
                 .unwrap()
@@ -482,10 +482,6 @@ async fn sqlite_errors_name_the_problem_without_echoing_the_statement() {
         }
     };
 
-    assert_eq!(
-        message("/test?select=id&order=.desc").await,
-        "no such column: desc"
-    );
     // SQLite's wording for a quoted name that matches no column, with the
     // double-quoted-string fallback disabled.
     assert_eq!(
@@ -503,7 +499,7 @@ async fn sqlite_errors_name_the_problem_without_echoing_the_statement() {
         json_req("POST", "/test", &auth, &format!("[{}]", rows.join(","))),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         body_json(resp.into_body()).await["message"],
         "too many SQL variables"

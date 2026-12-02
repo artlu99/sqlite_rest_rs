@@ -118,7 +118,7 @@ pub fn compile_update(
     let filters = parse_filters_from_query(uri)?;
     if require_filter && filters.is_empty() {
         return Err(ServerError::bad_request(
-            "expect to specifiy primary key query",
+            "expect to specify primary key query",
         ));
     }
     if !filters.is_empty() {
@@ -177,8 +177,17 @@ fn on_conflict_columns(uri: &Uri) -> AppResult<Vec<String>> {
             if value.is_empty() {
                 return Ok(vec![]);
             }
-            // Empty parts are kept: Go emits them verbatim and SQLite 500s.
-            return Ok(value.split(',').map(|s| s.trim().to_string()).collect());
+            return value
+                .split(',')
+                .map(|s| {
+                    let s = s.trim();
+                    if s.is_empty() {
+                        Err(ServerError::bad_request("empty column in on_conflict list"))
+                    } else {
+                        Ok(s.to_string())
+                    }
+                })
+                .collect::<AppResult<Vec<_>>>();
         }
     }
     Ok(vec![])

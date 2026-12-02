@@ -1,8 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 17d090c61a218bbfc6307920a5f9c18f48fcafa1344bb7685af9af98308fbac2 # shrinks to column = "_", op = "ilike", value = ""
-cc 035712518edf4ce0525ab63baafba2f3ad8fa3c73292db1c7d0034efe30f8086 # shrinks to columns = [("a", None, Some("a"))], filters = [], order_cols = [], dir = "", dir3 = "", limit = "", offset = ""

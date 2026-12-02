@@ -1,5 +1,6 @@
 use crate::error::{AppResult, ServerError};
 use crate::query::CompiledQuery;
+use axum::http::StatusCode;
 use rusqlite::{
     Connection, Error as SqliteError, OptionalExtension, params_from_iter, types::Value as SqlValue,
 };
@@ -120,19 +121,47 @@ fn validate_db_target(target: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// SQLite's own message for a failed statement. rusqlite reports
-/// statement-preparation failures as `"<message> in <statement> at offset
-/// <n>"`; the statement can be megabytes long and describes the schema, so
-/// only the message is passed on.
+/// SQLite's own message for a failed statement.
+///
+/// rusqlite reports statement-preparation failures as
+/// `SqliteError::SqlInputError { msg, sql, offset }`; the statement can be
+/// megabytes long, so only the message is passed on. Runtime errors
+/// (`SqliteError::SqliteFailure`) carry the message in the optional string.
 fn sqlite_message(err: &SqliteError) -> String {
     match err {
         SqliteError::SqlInputError { msg, .. } => msg.clone(),
+        SqliteError::SqliteFailure(_, Some(msg)) => msg.clone(),
         other => other.to_string(),
     }
 }
 
+/// Classify a SQLite error as a client fault (400) or a server fault (500).
+///
+/// Schema and constraint problems (`no such column`, `no such table`,
+/// foreign-key / unique / check violations, too many SQL variables) are caused
+/// by the request, not the server, so they are `400`. Locking, I/O, and
+/// memory failures are server faults and stay `500`.
 fn db_error(err: SqliteError) -> ServerError {
-    ServerError::internal(sqlite_message(&err))
+    let msg = sqlite_message(&err);
+    let status = match &err {
+        SqliteError::SqlInputError { msg, .. } if is_client_fault(msg) => StatusCode::BAD_REQUEST,
+        SqliteError::SqliteFailure(_, Some(msg)) if is_client_fault(msg) => StatusCode::BAD_REQUEST,
+        SqliteError::QueryReturnedNoRows => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ServerError::new(status, msg)
+}
+
+/// Whether a SQLite error message describes a problem with the request
+/// (bad column/table name, constraint violation) rather than the server.
+fn is_client_fault(msg: &str) -> bool {
+    msg.contains("no such column")
+        || msg.contains("no such table")
+        || msg.contains("has no column named")
+        || msg.contains("FOREIGN KEY constraint failed")
+        || msg.contains("UNIQUE constraint failed")
+        || msg.contains("CHECK constraint failed")
+        || msg.contains("too many SQL variables")
 }
 
 /// Every identifier this server emits is double-quoted. With SQLite's

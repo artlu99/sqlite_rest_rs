@@ -3,7 +3,7 @@ use crate::auth::require_jwt;
 use crate::config::ServeConfig;
 use crate::db::Db;
 use crate::error::{AppResult, ServerError};
-use crate::prefer::{CountMethod, ReturnMethod, parse_preference, parse_preference_lenient};
+use crate::prefer::{CountMethod, ReturnMethod, parse_preference};
 use crate::query::{
     compile_content_range, compile_delete, compile_exact_count, compile_insert, compile_select,
     compile_update, compile_update_single,
@@ -70,12 +70,12 @@ pub fn build_app(config: ServeConfig) -> AppResult<App> {
     });
 
     let addr = parse_addr(&config.http_addr)?;
-    let router = api_router(state);
+    let router = api_router(state, config.verbose);
     Ok(App { router, addr })
 }
 
 pub fn build_test_app(state: Arc<AppState>) -> Router {
-    api_router(state)
+    api_router(state, false)
 }
 
 /// Fail fast on a token file that would make authentication meaningless. A
@@ -89,11 +89,10 @@ fn check_token_file(path: &FsPath) -> AppResult<()> {
         ))),
         Ok(_) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            tracing::warn!(
-                path = %path.display(),
-                "--auth-token-file does not exist; every request fails with 500 until it does"
-            );
-            Ok(())
+            Err(ServerError::internal(format!(
+                "--auth-token-file {} does not exist: requests cannot be authenticated until it is provisioned",
+                path.display()
+            )))
         }
         Err(err) => Err(ServerError::internal(format!(
             "--auth-token-file {}: {err}",
@@ -106,7 +105,7 @@ fn check_token_file(path: &FsPath) -> AppResult<()> {
 /// than a feature limit: set far above any realistic payload.
 pub const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
 
-fn api_router(state: Arc<AppState>) -> Router {
+fn api_router(state: Arc<AppState>, verbose: bool) -> Router {
     let table_routes = Router::new()
         .route(
             "/{table}",
@@ -122,12 +121,17 @@ fn api_router(state: Arc<AppState>) -> Router {
         ))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_jwt));
 
-    Router::new()
+    let mut router = Router::new()
         .merge(table_routes)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .with_state(state);
+
+    if verbose {
+        router = router.layer(TraceLayer::new_for_http());
+    }
+
+    router
 }
 
 /// Body of a write request that declared a JSON content type.
@@ -252,8 +256,7 @@ async fn handle_update(
     headers: HeaderMap,
     body: JsonPayload,
 ) -> AppResult<Response> {
-    // Go only parses Prefer on GET and POST; writes ignore invalid values.
-    let preference = parse_preference_lenient(&headers)?;
+    let preference = parse_preference(&headers)?;
     let row = parse_payload_object(&body.0)?;
     let compiled = compile_update(&table, &uri, &row, false, preference)?;
 
@@ -273,8 +276,7 @@ async fn handle_update_single(
     headers: HeaderMap,
     body: JsonPayload,
 ) -> AppResult<Response> {
-    // Go only parses Prefer on GET and POST; writes ignore invalid values.
-    let preference = parse_preference_lenient(&headers)?;
+    let preference = parse_preference(&headers)?;
     let row = parse_payload_object(&body.0)?;
     let compiled = compile_update_single(&table, &uri, &row, preference)?;
 
@@ -293,8 +295,7 @@ async fn handle_delete(
     uri: Uri,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    // Go only parses Prefer on GET and POST; writes ignore invalid values.
-    let preference = parse_preference_lenient(&headers)?;
+    let preference = parse_preference(&headers)?;
     let compiled = compile_delete(&table, &uri, preference)?;
 
     if preference.return_method == ReturnMethod::Representation {

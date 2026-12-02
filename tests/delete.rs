@@ -3,13 +3,12 @@ mod common;
 use axum::http::StatusCode;
 use common::*;
 
-/// Go integration_delete_test.go NoTable: delete against a missing table
-/// surfaces SQLite's message as a plain 500.
+/// Delete against a missing table surfaces SQLite's message as a 400.
 #[tokio::test]
 async fn delete_no_table_surfaces_sqlite_error() {
     let env = make_env(&["test"], "");
     let resp = send(env.app(), json_req("DELETE", "/test", &env.bearer(), "")).await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp.into_body()).await;
     assert!(
         body["message"]
