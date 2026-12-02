@@ -66,6 +66,7 @@ pub fn make_env(allow: &[&str], schema_sql: &str) -> TestEnv {
             .map(|s| (*s).to_string())
             .collect::<HashSet<_>>(),
         token_cache: TokenFileCache::new(token_file.path()),
+        auth_disabled: false,
     });
 
     let token = encode(
@@ -79,6 +80,30 @@ pub fn make_env(allow: &[&str], schema_sql: &str) -> TestEnv {
         state,
         token,
         token_file,
+    }
+}
+
+/// Env with JWT auth disabled (`--auth-disabled`): no token file at all.
+pub fn make_env_no_auth(allow: &[&str], schema_sql: &str) -> TestEnv {
+    let db = Db::open_in_memory().unwrap();
+    if !schema_sql.is_empty() {
+        db.execute_sql(schema_sql).unwrap();
+    }
+
+    let state = Arc::new(AppState {
+        db,
+        allowlist: allow
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect::<HashSet<_>>(),
+        token_cache: TokenFileCache::new(""),
+        auth_disabled: true,
+    });
+
+    TestEnv {
+        state,
+        token: String::new(),
+        token_file: NamedTempFile::new().unwrap(),
     }
 }
 

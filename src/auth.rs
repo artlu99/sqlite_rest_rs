@@ -15,6 +15,10 @@ pub async fn require_jwt(
     req: Request,
     next: Next,
 ) -> Result<Response, ServerError> {
+    if state.auth_disabled {
+        return Ok(next.run(req).await);
+    }
+
     let header = req
         .headers()
         .get(axum::http::header::AUTHORIZATION)

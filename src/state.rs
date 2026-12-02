@@ -10,6 +10,8 @@ pub struct AppState {
     pub db: Db,
     pub allowlist: HashSet<String>,
     pub token_cache: TokenFileCache,
+    /// Local-testing opt-in: skips JWT verification entirely.
+    pub auth_disabled: bool,
 }
 
 impl AppState {

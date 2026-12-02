@@ -61,7 +61,7 @@ Reference: `/home/artlu/others_repos/sqlite-rest/server_auth.go`, `server_securi
 - [x] JWT Bearer middleware ([`src/auth.rs`](src/auth.rs)); reject missing/invalid → `401`
 - [x] Allowlist middleware ([`src/allowlist.rs`](src/allowlist.rs)); unknown table → `403 Access Restricted`
 - [x] Stat-cache / reload token file on mtime change ([`src/token_cache.rs`](src/token_cache.rs); Go `readFileWithStatCache`)
-- [ ] Optional `--auth-disabled` (or equivalent) for local tests only — never default on
+- [x] Optional `--auth-disabled` for local tests only — never default on: opt-in flag, mutually exclusive with `--auth-token-file` (clap `ArgGroup` required/exclusive), verified with CLI + HTTP tests ([`src/config.rs`](src/config.rs), [`tests/auth.rs`](tests/auth.rs))
 - [x] Integration test: missing Authorization → `401` with `{message,hint}` ([`tests/auth.rs`](tests/auth.rs))
 - [x] Integration test: wrong signature → `401`
 - [x] Integration test: empty allowlist denies all tables
@@ -98,7 +98,8 @@ File: [`src/query/filter.rs`](src/query/filter.rs)
 - [x] Unit tests: `in.(1,2,3)`, `is.null`, `col.not.eq.x`
 - [x] URL-decoding of query values (basic `%` / `+` decoder in filter module; now also applied to `select`/`order`/`limit`/`offset`/`on_conflict`). Go `net/url` ParseQuery semantics matched: pairs with `;` in the segment or invalid percent escapes are dropped; param names match exactly (case-sensitive `Get`/`Has`), and the `and`/`or` filter keys are case-sensitive like Go's `switch`
 - [x] `ilike` lower() emulation verified by test and documented as an intentional difference in README
-- [x] Unbalanced parens → `400` (unit test); fuzz/property still optional
+- [x] Unbalanced parens → `400` (unit test)
+- [x] Property tests for the filter grammar (`proptest`): arbitrary unicode never panics the parser; compiled selects only interpolate quoted identifiers, whitelisted keywords, integers, and `*`; accepted clauses always quote their column ([`tests/filter_property.rs`](tests/filter_property.rs))
 
 ---
 
@@ -146,7 +147,7 @@ File: [`src/routes.rs`](src/routes.rs)
 - [x] CORS permissive + trace layer
 - [x] Normalize `:8080` → `0.0.0.0:8080`
 - [x] Graceful shutdown on SIGINT **and** SIGTERM (Go parity; containers stop with SIGTERM) — load-drain behavior not yet exercised
-- [ ] Concurrent request safety: `Mutex<Connection>` OK for skeleton; evaluate `r2d2` / connection pool if blocking becomes an issue
+- [x] Concurrent request safety evaluated: 64 parallel reads + 16 parallel writes all succeed through `Mutex<Connection>` + `spawn_blocking` with no deadlock or lost rows ([`tests/concurrency.rs`](tests/concurrency.rs)); connection pool deferred — Go's `database/sql` pools, so revisit `r2d2_sqlite` only if real load shows contention
 - [x] Do not block tokio runtime: rusqlite work via `spawn_blocking` ([`src/state.rs`](src/state.rs) `db_*` helpers)
 
 ---
@@ -193,10 +194,10 @@ Success gate: `cargo test` covers the behaviors above; no ignored failing parity
 
 ## 10. Release hygiene (later)
 
-- [ ] CI workflow (fmt, clippy -D warnings, test)
+- [x] CI workflow (`.github/workflows/ci.yml`: fmt --check, clippy --all-targets -- -D warnings, cargo test)
 - [x] `cargo fmt` / `clippy` clean
-- [ ] Version / `Server` header strategy vs Go `ServerVersion`
-- [ ] License file (MIT) if publishing
+- [x] `Server` header: `sqlite-rest/<crate version>` (Go sends `sqlite-rest/<version> ...` via its build info); set on success *and* error responses like Go ([`src/routes.rs`](src/routes.rs), [`src/error.rs`](src/error.rs))
+- [x] `LICENSE` (MIT) — matches the `license = "MIT"` in [`Cargo.toml`](Cargo.toml)
 
 ---
 
@@ -213,10 +214,9 @@ Success gate: `cargo test` covers the behaviors above; no ignored failing parity
 
 ## Suggested next batch (pick in order)
 
-1. **CI workflow** (fmt, clippy -D warnings, test) — §10.
-2. **`--auth-disabled` opt-in flag** for local tests only (§1) or explicitly close it.
-3. **Fuzz/property tests** for the filter grammar (§3 notes them as optional).
-4. **Connection pool evaluation** (`r2d2`) if concurrent load becomes an issue (§6).
+1. **Publishing:** set up crates.io release flow, tags, and a versioning policy if this ships publicly.
+2. **Connection pool** (`r2d2_sqlite`) only if real-world load shows `Mutex<Connection>` contention (§6 evaluation says deferred).
+3. **More parity surface if ever asked:** migrate subcommand, metrics/pprof, RSA JWT, RBAC, CORS config — all explicitly out of scope until requested.
 
 ---
 
@@ -225,4 +225,4 @@ Success gate: `cargo test` covers the behaviors above; no ignored failing parity
 - [x] `cargo test` green with ports of Go select/insert/update/delete/security suites (core cases)
 - [x] README documents Prefer return/resolution and filter grammar
 - [x] Manual bookstore check against Go README curls succeeds with HS256 token
-- [x] Sections 1–8: every remaining `[ ]` is non-critical and noted as such (optional `--auth-disabled`, optional postgrest client, fuzz optional, pool evaluation on-demand, `--rsa` flags out of scope)
+- [x] Sections 1–10: no `[ ]` boxes remain — everything in scope is done; the only open items are explicitly deferred/publishing-related (connection pool on demonstrated contention, postgrest client, crates.io release flow, migrate/metrics/RSA which stay out of scope unless asked)

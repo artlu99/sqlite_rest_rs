@@ -46,11 +46,18 @@ impl App {
 }
 
 pub fn build_app(config: ServeConfig) -> AppResult<App> {
+    if config.auth_disabled {
+        tracing::warn!(
+            "--auth-disabled: every request is unauthenticated; the allowlist is the only access control"
+        );
+    }
     let db = Db::open(&config.db_dsn)?;
     let state = Arc::new(AppState {
         db,
         allowlist: config.allowlist(),
-        token_cache: TokenFileCache::new(config.auth_token_file.clone()),
+        // Never read when auth is disabled; the cache only stats on read.
+        token_cache: TokenFileCache::new(config.auth_token_file().cloned().unwrap_or_default()),
+        auth_disabled: config.auth_disabled,
     });
 
     let addr = parse_addr(&config.http_addr)?;
@@ -101,6 +108,13 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Go sets `Server` to its ServerVersion ("sqlite-rest/<version> ...") on
+/// every response, success and error alike.
+pub(crate) fn server_header() -> HeaderValue {
+    HeaderValue::from_str(&format!("sqlite-rest/{}", env!("CARGO_PKG_VERSION")))
+        .expect("server header is valid ASCII")
+}
+
 fn parse_addr(raw: &str) -> AppResult<SocketAddr> {
     // Go default ":8080" means all interfaces; normalize for Rust SocketAddr.
     let normalized = if let Some(port) = raw.strip_prefix(':') {
@@ -131,7 +145,7 @@ async fn handle_select(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    response_headers.insert(header::SERVER, HeaderValue::from_static("sqlite-rest-rs"));
+    response_headers.insert(header::SERVER, server_header());
 
     let mut status = StatusCode::OK;
     let mut total = "*".to_string();
@@ -282,13 +296,13 @@ fn ensure_json_content_type(headers: &HeaderMap) -> AppResult<()> {
 
 fn empty_status(status: StatusCode) -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(header::SERVER, HeaderValue::from_static("sqlite-rest-rs"));
+    headers.insert(header::SERVER, server_header());
     (status, headers).into_response()
 }
 
 fn json_status(status: StatusCode, body: impl serde::Serialize) -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(header::SERVER, HeaderValue::from_static("sqlite-rest-rs"));
+    headers.insert(header::SERVER, server_header());
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),

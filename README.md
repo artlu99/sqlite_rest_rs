@@ -38,9 +38,10 @@ curl -s -H "Authorization: Bearer $AUTH_TOKEN" 'http://127.0.0.1:8080/books?pric
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--http-addr` | `:8080` | listen address |
+| `--http-addr` | `0.0.0.0:8080` | listen address |
 | `--db-dsn` | required | SQLite path / DSN |
-| `--auth-token-file` | required | HMAC secret for HS256/384/512 JWT; hot-reloaded on mtime change |
+| `--auth-token-file` | required unless `--auth-disabled` | HMAC secret for HS256/384/512 JWT; hot-reloaded on mtime change |
+| `--auth-disabled` | off | disable JWT auth entirely — local testing only, mutually exclusive with `--auth-token-file` |
 | `--security-allow-table` | empty (deny all) | comma-separated tables/views |
 
 Graceful shutdown on SIGINT **and** SIGTERM.

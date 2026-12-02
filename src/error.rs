@@ -70,7 +70,10 @@ impl ServerError {
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         let status = self.status;
-        (status, Json(self)).into_response()
+        // Go's responseHeader() sets `Server` on error responses too.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::SERVER, crate::routes::server_header());
+        (status, headers, Json(self)).into_response()
     }
 }
 

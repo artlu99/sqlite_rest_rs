@@ -2,6 +2,7 @@
 name = "sqlite_rest_rs"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 description = "PostgREST-compatible REST API over SQLite (Rust rewrite skeleton)"
 license = "MIT"
 readme = "README.md"
@@ -37,3 +38,4 @@ serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }
+proptest = "1"
