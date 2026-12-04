@@ -708,6 +708,19 @@ fn wal_is_enabled_only_where_the_server_can_write() {
         pragma(&db, "journal_mode"),
         json!({"journal_mode": "memory"})
     );
+
+    // Shared cache on a file: its table locks do not wait for one another,
+    // so the connections cannot run at once. Nothing is switched.
+    let shared = dir.path().join("shared.db");
+    let target = format!("file:{}?cache=shared", shared.display());
+    let db = Db::open(&target, 4).unwrap();
+    assert_eq!(db.pool_size(), 1);
+    assert_eq!(
+        pragma(&db, "journal_mode"),
+        json!({"journal_mode": "delete"})
+    );
+    drop(db);
+    assert_eq!(journal_mode(&shared), "delete");
 }
 
 /// Not being able to switch to WAL is not fatal: the server opens the
@@ -733,10 +746,29 @@ fn a_database_that_cannot_switch_to_wal_still_opens() {
         b"[]"
     );
 
+    // Readers never block one another, so the pool asked for is kept.
+    assert_eq!(db.pool_size(), 2);
+
     // A write is the server's fault to report.
     let err = db.execute_sql("INSERT INTO t VALUES (1)").unwrap_err();
     assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(err.message.contains("readonly"), "{}", err.message);
+}
+
+/// Nothing could be served from it, so it is refused rather than warned
+/// about and then served broken.
+#[test]
+fn a_file_that_is_not_a_database_is_refused_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("books.db");
+    std::fs::write(&path, b"not a database, whatever the name says").unwrap();
+    let err = Db::open(path.to_str().unwrap(), 2).unwrap_err();
+    assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        err.message.contains("file is not a database"),
+        "{}",
+        err.message
+    );
 }
 
 #[test]

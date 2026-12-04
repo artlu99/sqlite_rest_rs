@@ -35,8 +35,12 @@ jsonwebtoken = "9"
 rusqlite = { version = "0.41", features = ["bundled", "modern_sqlite"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# `time` backs the per-request timeout (`routes::request_timeout`).
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+# `time` backs the request timeouts; `sync` the semaphore that admits database work.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+# The accept loop in `routes::App::run` drives hyper-util directly so that a
+# timer, and with it the header read timeout, can be given to it. The features
+# are exactly the ones `axum::serve`, which it replaces, enabled itself.
+hyper-util = { version = "0.1", features = ["server", "service", "tokio", "http1"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"

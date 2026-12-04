@@ -170,17 +170,17 @@ fn env_with(
     let secret = b"topsecret".to_vec();
     std::fs::write(token_file.path(), &secret).unwrap();
 
-    let state = Arc::new(AppState {
+    let state = Arc::new(AppState::new(
         db,
-        allowlist: allow
+        allow
             .iter()
             .map(|s| (*s).to_string())
             .collect::<HashSet<_>>(),
         // Never read when auth is disabled; the cache only stats on read.
-        token_cache: TokenFileCache::new(token_file.path()),
+        TokenFileCache::new(token_file.path()),
         auth_disabled,
         require_exp,
-    });
+    ));
 
     let token = encode(
         &Header::new(Algorithm::HS256),

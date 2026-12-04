@@ -2,8 +2,8 @@ use crate::error::{AppResult, ServerError};
 use crate::query::CompiledQuery;
 use axum::http::StatusCode;
 use rusqlite::{
-    Connection, Error as SqliteError, OptionalExtension, params_from_iter,
-    types::ValueRef as SqlValueRef,
+    Connection, Error as SqliteError, OptionalExtension, ffi::ErrorCode as SqliteCode,
+    params_from_iter, types::Value as SqlValue, types::ValueRef as SqlValueRef,
 };
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::Number;
@@ -33,9 +33,15 @@ impl Db {
     /// connections: a file path, or a SQLite `file:` URI
     /// (`file:books.db?mode=ro`) for read-only and other open-time options.
     ///
-    /// An in-memory database is private to the connection that opened it, so
-    /// it always gets a pool of one. All connections are opened here, before
-    /// any request is served, so an unusable target fails at startup.
+    /// What the target is, is taken from SQLite rather than from how the
+    /// string is spelled, and decides the pool. An in-memory database is
+    /// private to the connection that opened it and gets exactly one; so does
+    /// `cache=shared`, whose table locks do not wait for one another. A
+    /// writable file gets the pool asked for, on WAL. One that cannot be
+    /// switched keeps a single connection, since on a rollback journal extra
+    /// connections would only contend. A read-only database keeps the pool,
+    /// readers never blocking one another. A target that cannot be opened, or
+    /// that is not a database, is an error here, before anything is served.
     pub fn open(target: &str, pool_max: usize) -> AppResult<Self> {
         validate_db_target(target)?;
         Self::open_pool(target, pool_max)
@@ -46,62 +52,34 @@ impl Db {
         Self::open_pool(":memory:", 1)
     }
 
-    /// Number of connections in the pool.
+    /// Number of connections in the pool, idle or in use.
     pub fn pool_size(&self) -> usize {
         self.pool.size
     }
 
     fn open_pool(target: &str, pool_max: usize) -> AppResult<Self> {
-        let storage = StorageKind::of(target);
-        let size = match storage {
-            StorageKind::Memory => {
-                if pool_max > 1 {
-                    tracing::warn!(
-                        "--db-pool-max {pool_max} ignored: an in-memory database cannot be shared between connections"
-                    );
-                }
-                1
-            }
-            _ => pool_max.max(1),
+        let mut connections = vec![connect(target)?];
+        // `path()` is empty for exactly the databases no other connection can
+        // share, however the target spelled them: in-memory and temporary.
+        let wal = if connections[0].path() == Some("") {
+            warn_pool_ignored(
+                pool_max,
+                "an in-memory database is private to the connection that opened it",
+            );
+            false
+        } else if has_shared_cache(target) {
+            warn_pool_ignored(
+                pool_max,
+                "cache=shared locks whole tables per connection without waiting, so connections cannot run at once",
+            );
+            false
+        } else {
+            switch_to_wal(&mut connections, pool_max.max(1), target)?
         };
-
-        let mut connections = Vec::with_capacity(size);
-        for _ in 0..size {
-            let conn = Connection::open(target).map_err(ServerError::internal)?;
-            conn.execute_batch(
-                "PRAGMA foreign_keys = ON;
-                 PRAGMA busy_timeout = 5000;",
-            )
-            .map_err(ServerError::internal)?;
-            require_strict_identifiers(&conn)?;
-            connections.push(conn);
-        }
-
-        // WAL is recorded in the database file, but a connection only adopts
-        // it once it reads a non-empty file, so each one is switched
-        // explicitly. Read-only opens cannot switch and must not need to.
-        // Failing is not fatal: the server then runs on the database's
-        // rollback journal, where readers and the writer block each other.
-        let wal = match storage {
-            StorageKind::File => match connections.iter().try_for_each(enable_wal) {
-                Ok(()) => true,
-                Err(err) => {
-                    tracing::warn!(
-                        "could not enable WAL journaling ({err}); readers and the writer will block each other"
-                    );
-                    false
-                }
-            },
-            _ => false,
-        };
-        tracing::info!(pool = size, wal, "database opened");
+        tracing::info!(pool = connections.len(), wal, "database opened");
 
         Ok(Self {
-            pool: Pool {
-                size,
-                state: Mutex::new(PoolState { idle: connections }),
-                released: Condvar::new(),
-            },
+            pool: Pool::new(connections),
         })
     }
 
@@ -121,11 +99,17 @@ impl Db {
     /// Object keys are sorted, and a column that appears twice keeps its last
     /// value — the shape of the `serde_json::Map` rows this replaced, and of
     /// Go's `encoding/json`.
+    ///
+    /// Column names are taken from the statement once it has produced its
+    /// first row, and not before. A statement is compiled against the schema
+    /// its connection held when it was prepared, and nothing but a step
+    /// notices a change made to the schema since — the sqlite3 shell, a
+    /// migration while the server runs — and prepares it again; until then
+    /// it reports the old columns.
     pub fn query_json(&self, compiled: &CompiledQuery) -> AppResult<Vec<u8>> {
         let conn = self.pool.acquire();
         // Repeated SQL shapes skip SQLite's parse and plan steps.
         let mut stmt = conn.prepare_cached(&compiled.sql).map_err(db_error)?;
-        let keys = column_keys(stmt.column_names());
         let mut rows = stmt
             .query(params_from_iter(compiled.params.iter().cloned()))
             .map_err(db_error)?;
@@ -135,9 +119,31 @@ impl Db {
         let mut array = serializer
             .serialize_seq(None)
             .map_err(ServerError::internal)?;
+
+        // The first row's cells are taken out before its names are read: a
+        // row and its statement cannot be borrowed at the same time, and
+        // reading its cells is the row's last use.
+        let mut keys = Vec::new();
+        if let Some(first) = rows.next().map_err(ServerError::internal)? {
+            let cells = cells_of(first)?;
+            keys = column_keys(
+                rows.as_ref()
+                    .expect("a row was stepped, so the statement is live")
+                    .column_names(),
+            );
+            array
+                .serialize_element(&JsonRow {
+                    keys: &keys,
+                    values: RowValues::Copied(&cells),
+                })
+                .map_err(ServerError::internal)?;
+        }
         while let Some(row) = rows.next().map_err(ServerError::internal)? {
             array
-                .serialize_element(&JsonRow { keys: &keys, row })
+                .serialize_element(&JsonRow {
+                    keys: &keys,
+                    values: RowValues::Live(row),
+                })
                 .map_err(ServerError::internal)?;
         }
         SerializeSeq::end(array).map_err(ServerError::internal)?;
@@ -162,6 +168,132 @@ impl Db {
     }
 }
 
+/// Open one connection with the settings every connection carries: foreign
+/// keys enforced, and writers waiting up to five seconds for a lock instead of
+/// failing at once with "database is locked". Both are per-connection
+/// settings, so they are set on each.
+fn connect(target: &str) -> AppResult<Connection> {
+    let conn = Connection::open(target).map_err(ServerError::internal)?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(ServerError::internal)?;
+    require_strict_identifiers(&conn)?;
+    Ok(conn)
+}
+
+/// Say so when the pool asked for cannot be given.
+fn warn_pool_ignored(pool_max: usize, why: &str) {
+    if pool_max > 1 {
+        tracing::warn!("--db-pool-max {pool_max} ignored: {why}");
+    }
+}
+
+/// Whether a `file:` URI asks for `cache=shared`. SQLite compares the
+/// parameter's name and value exactly, upper case included, and lets a later
+/// `cache=` override an earlier one; this does the same.
+fn has_shared_cache(target: &str) -> bool {
+    let Some((_, query)) = target.split_once('?') else {
+        return false;
+    };
+    if !target.starts_with("file:") {
+        return false;
+    }
+    let mut cache = None;
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        if key == "cache" {
+            cache = Some(value);
+        }
+    }
+    cache.as_deref() == Some("shared")
+}
+
+/// Switch a writable file database to WAL and complete the pool around it.
+/// Returns whether WAL is in effect.
+fn switch_to_wal(connections: &mut Vec<Connection>, size: usize, target: &str) -> AppResult<bool> {
+    // WAL is recorded in the database file, but a connection only adopts it
+    // once it reads a non-empty file, so each one is switched explicitly.
+    match enable_wal(&connections[0]) {
+        Ok(()) => {
+            while connections.len() < size {
+                let conn = connect(target)?;
+                enable_wal(&conn).map_err(|failure| {
+                    ServerError::internal(format!(
+                        "a pooled connection could not be put into WAL mode: {failure}"
+                    ))
+                })?;
+                connections.push(conn);
+            }
+            Ok(true)
+        }
+        Err(failure @ WalFailure::Unusable(_)) => Err(ServerError::internal(format!(
+            "--db-dsn {target:?} cannot be served: {failure}"
+        ))),
+        Err(WalFailure::ReadOnly) => {
+            tracing::info!("database is read-only; its journal mode is left as it is");
+            while connections.len() < size {
+                connections.push(connect(target)?);
+            }
+            Ok(false)
+        }
+        Err(WalFailure::Refused(reason)) => {
+            tracing::warn!(
+                "could not enable WAL journaling ({reason}); serving on the database's own journal \
+                 with one connection, where readers and the writer would otherwise block each other"
+            );
+            connections.truncate(1);
+            Ok(false)
+        }
+    }
+}
+
+/// Why a database could not be switched to WAL.
+enum WalFailure {
+    /// Not a database, or a damaged one: nothing could be served from it.
+    Unusable(SqliteError),
+    /// Read-only, or in a directory that is. Readers share a rollback journal
+    /// without blocking one another, so the pool can stay.
+    ReadOnly,
+    /// Writable but not switchable. On a rollback journal a writer excludes
+    /// every reader, so only one connection is kept.
+    Refused(String),
+}
+
+impl std::fmt::Display for WalFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unusable(err) => write!(f, "{}", sqlite_message(err)),
+            Self::ReadOnly => write!(f, "the database is read-only"),
+            Self::Refused(reason) => write!(f, "{reason}"),
+        }
+    }
+}
+
+/// Put `conn` into WAL mode, or say why it could not be.
+fn enable_wal(conn: &Connection) -> Result<(), WalFailure> {
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(wal_failure)?;
+    if mode.eq_ignore_ascii_case("wal") {
+        Ok(())
+    } else {
+        Err(WalFailure::Refused(format!("journal mode is {mode}")))
+    }
+}
+
+/// What SQLite failing to switch a database to WAL means for serving it.
+/// Matched on primary codes, so every extended form is covered as well.
+fn wal_failure(err: SqliteError) -> WalFailure {
+    match err.sqlite_error_code() {
+        Some(SqliteCode::NotADatabase | SqliteCode::DatabaseCorrupt) => WalFailure::Unusable(err),
+        // Read-only, or in a directory too tight for the journal files:
+        // reads still work and never block one another.
+        Some(SqliteCode::ReadOnly | SqliteCode::CannotOpen) => WalFailure::ReadOnly,
+        _ => WalFailure::Refused(sqlite_message(&err)),
+    }
+}
+
 /// Connections waiting to be used. Callers never run code of their own under
 /// the lock, so the state is consistent whenever the lock is released and a
 /// panic elsewhere cannot leave it unusable; a poisoned lock is therefore
@@ -178,18 +310,30 @@ struct PoolState {
 }
 
 impl Pool {
+    fn new(connections: Vec<Connection>) -> Self {
+        let size = connections.len();
+        Self {
+            size,
+            state: Mutex::new(PoolState { idle: connections }),
+            released: Condvar::new(),
+        }
+    }
+
     /// Take a connection, waiting for one to be released if all are in use.
     fn acquire(&self) -> PooledConnection<'_> {
-        let mut state = self.lock();
-        while state.idle.is_empty() {
-            state = self
-                .released
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+        let conn = {
+            let mut state = self.lock();
+            while state.idle.is_empty() {
+                state = self
+                    .released
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            state.idle.pop().expect("checked above")
+        };
         PooledConnection {
             pool: self,
-            conn: Some(state.idle.pop().expect("checked above")),
+            conn: Some(conn),
         }
     }
 
@@ -225,62 +369,6 @@ impl Drop for PooledConnection<'_> {
             self.pool.lock().idle.push(conn);
             self.pool.released.notify_one();
         }
-    }
-}
-
-/// Where a database lives, read off its target. This decides whether
-/// connections can share it and whether WAL journalling applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StorageKind {
-    /// A private in-memory database: no other connection can see its data.
-    Memory,
-    /// Opened with `mode=ro`: its journal mode must be left alone.
-    ReadOnly,
-    /// A database file this process may write.
-    File,
-}
-
-impl StorageKind {
-    fn of(target: &str) -> Self {
-        if target.eq_ignore_ascii_case(":memory:") {
-            return Self::Memory;
-        }
-        if target
-            .get(..5)
-            .is_none_or(|prefix| !prefix.eq_ignore_ascii_case("file:"))
-        {
-            return Self::File;
-        }
-        let (path, query) = target[5..].split_once('?').unwrap_or((&target[5..], ""));
-        if path.eq_ignore_ascii_case(":memory:") {
-            return Self::Memory;
-        }
-        // SQLite decodes `%XX` escapes and compares names and values without
-        // regard to case; the last `mode=` wins.
-        let mut mode = None;
-        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-            if key.eq_ignore_ascii_case("mode") {
-                mode = Some(value.to_ascii_lowercase());
-            }
-        }
-        match mode.as_deref() {
-            Some("memory") => Self::Memory,
-            Some("ro") => Self::ReadOnly,
-            _ => Self::File,
-        }
-    }
-}
-
-/// Put `conn` into WAL mode, if it can be. Reports the journal mode SQLite
-/// kept when it could not switch.
-fn enable_wal(conn: &Connection) -> Result<(), String> {
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-        .map_err(|err| sqlite_message(&err))?;
-    if mode.eq_ignore_ascii_case("wal") {
-        Ok(())
-    } else {
-        Err(format!("journal mode is {mode}"))
     }
 }
 
@@ -394,7 +482,25 @@ fn column_keys<'a>(names: impl Iterator<Item = &'a str>) -> Vec<ColumnKey> {
 /// the intermediate `serde_json::Value`s.
 struct JsonRow<'a, 'b> {
     keys: &'a [ColumnKey],
-    row: &'a rusqlite::Row<'b>,
+    values: RowValues<'a, 'b>,
+}
+
+/// Where a row's cells come from: the statement, or a copy taken from it.
+enum RowValues<'a, 'b> {
+    Live(&'b rusqlite::Row<'b>),
+    Copied(&'a [SqlValue]),
+}
+
+impl RowValues<'_, '_> {
+    fn get(&self, index: usize) -> rusqlite::Result<SqlValueRef<'_>> {
+        match self {
+            Self::Live(row) => row.get_ref(index),
+            Self::Copied(cells) => cells
+                .get(index)
+                .ok_or(SqliteError::InvalidColumnIndex(index))
+                .map(SqlValueRef::from),
+        }
+    }
 }
 
 impl Serialize for JsonRow<'_, '_> {
@@ -402,13 +508,29 @@ impl Serialize for JsonRow<'_, '_> {
         let mut map = serializer.serialize_map(Some(self.keys.len()))?;
         for key in self.keys {
             let value = self
-                .row
-                .get_ref(key.index)
+                .values
+                .get(key.index)
                 .map_err(serde::ser::Error::custom)?;
             map.serialize_entry(&key.name, &JsonCell(value))?;
         }
         map.end()
     }
+}
+
+/// The cells of a row whose column count is not known yet: read index by
+/// index until the statement reports that there is no such column.
+fn cells_of(row: &rusqlite::Row<'_>) -> AppResult<Vec<SqlValue>> {
+    let mut cells = Vec::new();
+    for index in 0.. {
+        match row.get_ref(index) {
+            Ok(value) => cells.push(SqlValue::try_from(value).map_err(ServerError::internal)?),
+            Err(SqliteError::InvalidColumnIndex(_)) => return Ok(cells),
+            Err(err) => return Err(ServerError::internal(err)),
+        }
+    }
+    Err(ServerError::internal(
+        "a row with more columns than can be counted",
+    ))
 }
 
 /// A SQLite value as JSON: text as a string, integers and reals as numbers, a
@@ -527,25 +649,46 @@ mod tests {
     }
 
     #[test]
-    fn storage_kind_is_read_off_the_target() {
-        for (target, kind) in [
-            ("books.db", StorageKind::File),
-            ("./books.db", StorageKind::File),
-            ("file:books.db", StorageKind::File),
-            ("file:books.db?cache=shared", StorageKind::File),
-            ("file:books.db?mode=rwc", StorageKind::File),
-            ("file:books.db?mode=ro", StorageKind::ReadOnly),
-            ("file:books.db?immutable=1&mode=R%4F", StorageKind::ReadOnly),
-            ("file:books.db?mode=rw&mode=ro", StorageKind::ReadOnly),
-            (":memory:", StorageKind::Memory),
-            (
-                "file:books.db?mode=memory&cache=shared",
-                StorageKind::Memory,
-            ),
-            ("file::memory:?cache=shared", StorageKind::Memory),
+    fn a_database_no_other_connection_can_share_gets_no_pool() {
+        // However the target is spelled, SQLite reports no path for exactly
+        // the databases that are private to the connection that opened them:
+        // in-memory ones, and temporary ones.
+        for target in [
+            ":memory:",
+            "file::memory:",
+            "file::memory:?cache=shared",
+            "file:books?mode=memory&cache=shared",
+            "file:%3Amemory:",
+            "file:books.db?mode=memory",
+            "file:",
         ] {
-            assert_eq!(StorageKind::of(target), kind, "{target}");
+            assert_eq!(Db::open_pool(target, 8).unwrap().pool_size(), 1, "{target}");
         }
+    }
+
+    #[test]
+    fn shared_cache_is_recognized_exactly_as_sqlite_reads_it() {
+        assert!(has_shared_cache("file:books.db?cache=shared"));
+        assert!(has_shared_cache("file:books.db?mode=rw&cache=sh%61red"));
+        assert!(has_shared_cache("file:books.db?cache=private&cache=shared"));
+
+        // SQLite matches the name and the value exactly and lets a later
+        // `cache=` win, so none of these asks for a shared cache.
+        for target in [
+            "books.db?cache=shared",
+            "file:books.db?Cache=shared",
+            "file:books.db?cache=Shared",
+            "file:books.db?xcache=shared",
+            "file:books.db?cache=shared&cache=private",
+            "file:books.db",
+        ] {
+            assert!(!has_shared_cache(target), "{target}");
+        }
+
+        // Shared-cache table locks do not wait for one another: one connection.
+        let dir = tempfile::tempdir().unwrap();
+        let target = format!("file:{}?cache=shared", dir.path().join("b.db").display());
+        assert_eq!(Db::open_pool(&target, 4).unwrap().pool_size(), 1);
     }
 
     #[test]
@@ -557,8 +700,98 @@ mod tests {
         assert!(column_keys([].into_iter()).is_empty());
     }
 
+    #[test]
+    fn only_an_unusable_database_is_fatal_at_startup() {
+        use rusqlite::ffi::{
+            SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_CORRUPT, SQLITE_FULL, SQLITE_IOERR, SQLITE_LOCKED,
+            SQLITE_NOMEM, SQLITE_NOTADB, SQLITE_READONLY,
+        };
+        let failure = |code| {
+            wal_failure(SqliteError::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("message".into()),
+            ))
+        };
+        assert!(matches!(failure(SQLITE_NOTADB), WalFailure::Unusable(_)));
+        assert!(matches!(failure(SQLITE_CORRUPT), WalFailure::Unusable(_)));
+        assert!(matches!(failure(SQLITE_READONLY), WalFailure::ReadOnly));
+        assert!(matches!(failure(SQLITE_CANTOPEN), WalFailure::ReadOnly));
+        // Anything else is a writable database left on its own journal.
+        for code in [
+            SQLITE_IOERR,
+            SQLITE_BUSY,
+            SQLITE_LOCKED,
+            SQLITE_FULL,
+            SQLITE_NOMEM,
+        ] {
+            assert!(
+                matches!(failure(code), WalFailure::Refused(_)),
+                "code {code}"
+            );
+        }
+    }
+
     fn select(db: &Db, sql: &str) -> String {
         String::from_utf8(db.query_json(&CompiledQuery::new(sql, vec![])).unwrap()).unwrap()
+    }
+
+    /// The realistic case: the schema changes under a running server, from
+    /// another connection to the same file.
+    #[test]
+    fn a_schema_change_by_another_connection_is_seen_by_cached_statements() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("books.db");
+        let target = target.to_str().unwrap();
+        let db = Db::open(target, 1).unwrap();
+        db.execute_sql("CREATE TABLE t (a)").unwrap();
+        let select = || CompiledQuery::new("select * from t", vec![]);
+
+        // This run leaves the statement in the cache.
+        assert_eq!(db.query_json(&select()).unwrap(), b"[]");
+
+        let other = Connection::open(target).unwrap();
+        other
+            .execute_batch(
+                "INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN b; UPDATE t SET b = 2;",
+            )
+            .unwrap();
+        assert_eq!(db.query_json(&select()).unwrap(), br#"[{"a":1,"b":2}]"#);
+
+        other.execute_batch("ALTER TABLE t DROP COLUMN a").unwrap();
+        assert_eq!(db.query_json(&select()).unwrap(), br#"[{"b":2}]"#);
+    }
+
+    /// Statements are cached, but a schema change made elsewhere (the sqlite3
+    /// shell, a library consumer) is only picked up when a cached statement
+    /// is first stepped. The columns must be the ones actually returned.
+    #[test]
+    fn column_names_follow_a_schema_change_made_elsewhere() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_sql("CREATE TABLE t (a)").unwrap();
+        let select = || CompiledQuery::new("select * from t", vec![]);
+
+        // This run is what leaves the statement in the cache.
+        assert_eq!(db.query_json(&select()).unwrap(), b"[]");
+
+        db.execute_sql("ALTER TABLE t ADD COLUMN b; INSERT INTO t VALUES (1, 2)")
+            .unwrap();
+        assert_eq!(db.query_json(&select()).unwrap(), br#"[{"a":1,"b":2}]"#);
+
+        db.execute_sql("ALTER TABLE t DROP COLUMN a").unwrap();
+        assert_eq!(db.query_json(&select()).unwrap(), br#"[{"b":2}]"#);
+
+        // The same for a write that returns rows: its result must not lose a
+        // column, and it must not be reported as failed once it has run.
+        db.execute_sql("CREATE TABLE u (x)").unwrap();
+        let insert = || {
+            CompiledQuery::new(
+                r#"insert into "u" ("x") values (?) returning *"#,
+                vec![rusqlite::types::Value::Integer(9)],
+            )
+        };
+        assert_eq!(db.query_json(&insert()).unwrap(), br#"[{"x":9}]"#);
+        db.execute_sql("ALTER TABLE u ADD COLUMN y").unwrap();
+        assert_eq!(db.query_json(&insert()).unwrap(), br#"[{"x":9,"y":null}]"#);
     }
 
     #[test]

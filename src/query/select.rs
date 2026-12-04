@@ -11,7 +11,7 @@ pub struct LimitOffset {
     pub offset: i64,
 }
 
-/// Rows returned to a GET that names no `limit`, `offset` or `Range`. Without
+/// Rows returned to a GET that names neither `limit` nor `Range`. Without
 /// it a single request would pull a whole table into memory, however large;
 /// the page is advertised in `Content-Range` so clients can page through.
 /// An explicit limit, including a negative "no limit", is honoured as asked.

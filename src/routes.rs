@@ -17,8 +17,12 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Router, middleware};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as ConnectionBuilder;
+use hyper_util::service::TowerToHyperService;
 use serde_json::{Map, Value as JsonValue};
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -28,18 +32,87 @@ use tower_http::trace::TraceLayer;
 pub struct App {
     router: Router,
     addr: SocketAddr,
+    /// How long a request may take to deliver its whole head.
+    head_timeout: Duration,
 }
 
 impl App {
+    /// Serve until SIGINT or SIGTERM. Connections that are idle when the
+    /// signal arrives are closed at once; requests in flight are let finish.
     pub async fn run(self) -> AppResult<()> {
+        use tokio::sync::watch;
+
         let listener = TcpListener::bind(self.addr)
             .await
             .map_err(ServerError::internal)?;
         tracing::info!(addr = %self.addr, "server started");
-        axum::serve(listener, self.router)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-            .map_err(ServerError::internal)
+
+        let mut connections = ConnectionBuilder::new(TokioExecutor::new());
+        // A request head that is not complete within the budget ends its
+        // connection. hyper applies this timeout only when it has a timer,
+        // and `axum::serve`, which this accept loop stands in for, sets
+        // none: without one, a client that dribbles a request line holds its
+        // connection for good. hyper counts from the first byte, so this is
+        // about requests that have started; a connection on which nothing
+        // ever arrives, and a keep-alive connection idling between requests,
+        // are left to a reverse proxy's idle timeout.
+        connections
+            .http1()
+            .timer(TokioTimer::new())
+            .header_read_timeout(self.head_timeout);
+
+        // Shutdown is signalled by dropping `shutting_down`, whose receivers
+        // every connection holds; the connections still being served each
+        // hold a receiver of `open`, so it is empty once all of them are done.
+        let (shutting_down, shutdown_rx) = watch::channel(());
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            drop(shutdown_rx);
+        });
+        let (open, open_rx) = watch::channel(());
+
+        loop {
+            let accepted = tokio::select! {
+                _ = shutting_down.closed() => break,
+                accepted = listener.accept() => accepted,
+            };
+            let (stream, peer) = match accepted {
+                Ok(accepted) => accepted,
+                Err(err) => {
+                    tracing::debug!("could not accept a connection: {err}");
+                    continue;
+                }
+            };
+            let shutting_down = shutting_down.clone();
+            let open_rx = open_rx.clone();
+            let service = TowerToHyperService::new(self.router.clone());
+            let connection = connections
+                .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                .into_owned();
+            tokio::spawn(async move {
+                let mut connection = pin!(connection);
+                let result = tokio::select! {
+                    result = connection.as_mut() => result,
+                    _ = shutting_down.closed() => {
+                        // Lets a request in flight finish, and closes an idle
+                        // connection now.
+                        connection.as_mut().graceful_shutdown();
+                        connection.as_mut().await
+                    }
+                };
+                if let Err(err) = result {
+                    tracing::debug!("connection from {peer} ended early: {err}");
+                }
+                drop(open_rx);
+            });
+        }
+
+        // No new connections now; the open ones finish what they are doing.
+        drop(open_rx);
+        drop(listener);
+        drop(shutting_down);
+        open.closed().await;
+        Ok(())
     }
 
     pub fn router(&self) -> Router {
@@ -60,14 +133,15 @@ pub fn build_app(config: ServeConfig) -> AppResult<App> {
         )?;
     }
     let db = Db::open(&config.db_dsn, config.db_pool_max)?;
-    let state = Arc::new(AppState {
+    // Never read when auth is disabled; the cache only stats on read.
+    let token_cache = TokenFileCache::new(config.auth_token_file().cloned().unwrap_or_default());
+    let state = Arc::new(AppState::new(
         db,
-        allowlist: config.allowlist(),
-        // Never read when auth is disabled; the cache only stats on read.
-        token_cache: TokenFileCache::new(config.auth_token_file().cloned().unwrap_or_default()),
-        auth_disabled: config.auth_disabled,
-        require_exp: config.require_exp,
-    });
+        config.allowlist(),
+        token_cache,
+        config.auth_disabled,
+        config.require_exp,
+    ));
 
     let addr = parse_addr(&config.http_addr)?;
     let limits = HttpLimits {
@@ -75,7 +149,11 @@ pub fn build_app(config: ServeConfig) -> AppResult<App> {
         request_timeout: config.request_timeout(),
     };
     let router = api_router(state, limits, config.verbose, &config.cors_origin);
-    Ok(App { router, addr })
+    Ok(App {
+        router,
+        addr,
+        head_timeout: limits.request_timeout,
+    })
 }
 
 pub fn build_test_app(state: Arc<AppState>) -> Router {
@@ -98,8 +176,9 @@ pub fn build_test_app_with_limits(state: Arc<AppState>, limits: HttpLimits) -> R
 pub struct HttpLimits {
     /// Largest request body accepted on the write routes.
     pub max_body_bytes: usize,
-    /// Total time budget for one request, body reads and database work
-    /// included.
+    /// Budget for one request. Its whole head has to arrive within the
+    /// budget, counted from its first byte, and the rest of the request —
+    /// body and database work — has to finish within it.
     pub request_timeout: Duration,
 }
 
@@ -169,12 +248,14 @@ fn api_router(
     router
 }
 
-/// One time budget per request. The handler future includes reading the
-/// request body, so a client that announces a body and then stops sending is
-/// answered rather than waited on; hyper's own header read timeout covers a
-/// request head that never completes. When the budget runs out the handler is
-/// dropped, which cancels everything still waiting on it. Work already handed
-/// to a blocking thread (a SQLite call) runs to completion on its own.
+/// One time budget for the request once its head has arrived. The handler
+/// future includes reading the request body, so a client that announces a
+/// body and then stops sending is answered rather than waited on; a head
+/// that never completes is cut off by hyper's header read timeout, which
+/// `App::run` arms with the same budget. When the budget runs out the
+/// handler is dropped, which cancels everything still waiting on it — a
+/// place in the database queue included. Work already handed to a blocking
+/// thread (a SQLite call) runs to completion on its own.
 async fn request_timeout(req: Request, next: middleware::Next, budget: Duration) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();

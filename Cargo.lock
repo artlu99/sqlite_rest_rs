@@ -1035,6 +1035,7 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "http-body-util",
+ "hyper-util",
  "jsonwebtoken",
  "proptest",
  "rusqlite",

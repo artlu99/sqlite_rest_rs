@@ -1,11 +1,13 @@
 //! Concurrent-load behaviour of the connection pool: many parallel readers
 //! and writers must all succeed without deadlock or lost rows, and a read
-//! must not queue behind a write that is itself waiting for the database lock
-//! (HARDENING_PLAN P1).
+//! must not queue behind a write that is itself waiting for the database lock.
 //!
 //! Parallelism is measured rather than timed: an outside connection holds the
 //! database's write lock, so a read that completes *before* that lock is
-//! released cannot have waited for the blocked write.
+//! released cannot have waited for the blocked write. The measurement is not
+//! vacuous: run against a pool of one, that read waits and the test fails.
+//! That a single connection serialises everything is pinned on its own, without
+//! timing, by `db::tests::a_single_connection_is_handed_to_one_caller_at_a_time`.
 mod common;
 
 use axum::http::StatusCode;
@@ -145,46 +147,10 @@ async fn reads_do_not_queue_behind_a_writer_waiting_for_the_lock() {
     assert_eq!(rows, serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}]));
 }
 
-/// The measurement above is not vacuous: with a single connection, the same
-/// read has to wait for the blocked write. This is what the pool buys.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_single_connection_still_queues_reads_behind_the_blocked_write() {
-    let dir = tempfile::tempdir().unwrap();
-    let env = make_env_on_disk(
-        dir.path(),
-        1,
-        &["test"],
-        "CREATE TABLE test (id INTEGER PRIMARY KEY);
-         INSERT INTO test (id) VALUES (1);",
-    );
-    let blocker = hold_write_lock(dir.path());
-
-    let inserter = tokio::spawn({
-        let app = env.app();
-        let auth = env.bearer();
-        async move { send(app, json_req("POST", "/test", &auth, r#"{"id":3}"#)).await }
-    });
-    tokio::time::sleep(Duration::from_millis(250)).await;
-
-    // The only connection is the one the insert is waiting on.
-    let read = send(env.app(), get("/test?select=id&order=id", &env.bearer()));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), read)
-            .await
-            .is_err(),
-        "with one connection the read has to wait"
-    );
-
-    blocker.execute_batch("COMMIT").unwrap();
-    let resp = tokio::time::timeout(MUST_NOT_BLOCK_FOR, inserter)
-        .await
-        .expect("the insert completes once the lock is released")
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-}
-
-/// `PRAGMA foreign_keys` is a per-connection setting. More concurrent
-/// violating writes than connections, so that every one of them is used.
+/// `PRAGMA foreign_keys` is a per-connection setting, applied to each
+/// connection by the same code, so this is a sanity check rather than a proof:
+/// it sends more concurrent violating writes than there are connections, and
+/// a connection without the setting would answer one of them with 201.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_connection_in_the_pool_enforces_foreign_keys() {
     let dir = tempfile::tempdir().unwrap();

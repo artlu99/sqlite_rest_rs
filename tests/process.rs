@@ -392,10 +392,9 @@ fn a_stalled_request_body_is_reaped_by_the_timeout() {
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
 }
 
-/// The server starts with its defaults over a file database, which puts it in
-/// WAL mode with the default pool.
+/// A file database is put in WAL mode and served by the pool asked for.
 #[test]
-fn a_file_database_is_served_from_wal_with_the_default_pool() {
+fn a_file_database_is_served_from_wal_with_the_configured_pool() {
     let (dir, token, token_file) = credentials();
     let db = dir.path().join("books.db");
     let target = db.to_str().unwrap();
@@ -415,6 +414,103 @@ fn a_file_database_is_served_from_wal_with_the_default_pool() {
     // The start-up log tells the operator what it opened.
     let log = plain_log(&server);
     assert!(log.contains("pool=3 wal=true"), "{log}");
+}
+
+/// A client that starts a request and never finishes its *head* — a request
+/// line that trails off, or a single lone byte — holds its connection for no
+/// longer than the budget. hyper counts from the first byte and closes the
+/// connection when the head is not complete in time, but only when it has
+/// been given a timer, which `axum::serve` never gave it. (A connection on
+/// which nothing is ever sent is not covered: nothing has started.)
+#[test]
+fn a_stalled_request_head_is_reaped_by_the_timeout() {
+    let (dir, token, token_file) = credentials();
+    let target = dir.path().join("books.db");
+    let target = target.to_str().unwrap();
+    Db::open(target, 1)
+        .unwrap()
+        .execute_sql("CREATE TABLE test (id INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    let mut server = start(target, &token_file, &["--request-timeout-secs", "1"]);
+    for (what, bytes) in [
+        (
+            "a request line that trails off",
+            &b"GET /test HTTP/1.1\r\nHost: loc"[..],
+        ),
+        ("a single byte and nothing more", &b"G"[..]),
+    ] {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let started = Instant::now();
+        stream.write_all(bytes).unwrap();
+        let response = read_until_closed(&mut stream);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{what}: the connection stayed open for {:?}",
+            started.elapsed()
+        );
+        assert!(!response.starts_with("HTTP/1.1 200"), "{what}: {response}");
+    }
+
+    // The server is no worse for it.
+    assert!(server.child.try_wait().unwrap().is_none(), "server exited");
+    let status = request(server.port, "GET", "/test?select=id", &token, "");
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+}
+
+/// SIGTERM stops the listener, but a request already in flight is let to
+/// finish, and the server then exits cleanly.
+#[cfg(unix)]
+#[test]
+fn a_request_in_flight_is_let_to_finish_on_sigterm() {
+    let (dir, token, token_file) = credentials();
+    let db = dir.path().join("books.db");
+    let target = db.to_str().unwrap();
+    Db::open(target, 1)
+        .unwrap()
+        .execute_sql("CREATE TABLE test (id INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    // Someone else holds the write lock, so the insert below is in flight,
+    // waiting for it, when the signal arrives.
+    let blocker = rusqlite::Connection::open(&db).unwrap();
+    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+    let mut server = start(target, &token_file, &[]);
+    let port = server.port;
+    let insert = {
+        let token = token.clone();
+        std::thread::spawn(move || request(port, "POST", "/test", &token, r#"{"id":1}"#))
+    };
+    std::thread::sleep(Duration::from_millis(250));
+
+    let signaled = Command::new("kill")
+        .args(["-TERM", &server.child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(signaled.success(), "could not send SIGTERM");
+
+    // Nothing new is accepted after the signal has been seen...
+    let mut accepting = true;
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(50));
+        if TcpStream::connect(("127.0.0.1", port)).is_err() {
+            accepting = false;
+            break;
+        }
+    }
+    assert!(!accepting, "still accepting connections after SIGTERM");
+
+    // ...while the request in flight completes as soon as it can, and the
+    // server exits cleanly once it has.
+    blocker.execute_batch("COMMIT").unwrap();
+    let status = insert.join().unwrap();
+    assert!(status.starts_with("HTTP/1.1 201"), "{status}");
+    let exit = server.child.wait().unwrap();
+    assert!(exit.success(), "{exit}");
 }
 
 /// A token without `exp` is refused once `--require-exp` is set.

@@ -172,12 +172,16 @@ Values are always bound as parameters; table and column names are validated
   get `413 {"message":"Payload Too Large"}` as soon as the limit is crossed,
   without reading the rest. (Bodies are held in memory.)
 - **Every request has a time budget**, 30 s by default
-  (`--request-timeout-secs`), body reads and database work included. A request
-  that outruns it gets `408 {"message":"Request Timeout"}`: a client that
-  announces a body and never finishes sending it is dropped, not waited on.
-  Database work that has already started cannot be stopped, so a `408` on a
-  write means its outcome is unknown — as with any timeout, check before
-  retrying.
+  (`--request-timeout-secs`). Its whole head has to arrive within the budget,
+  counted from its first byte, and the rest — body and database work — has to
+  finish within it. A request that outruns it gets
+  `408 {"message":"Request Timeout"}`: a client that announces a body and
+  never finishes sending it is dropped, not waited on. Database work that has
+  already started cannot be stopped, so a `408` on a write means its outcome
+  is unknown — as with any timeout, check before retrying. Two kinds of
+  connection are deliberately not closed: one on which a client never sends
+  anything, and a keep-alive connection idling between requests. In front of
+  an untrusted network, a reverse proxy's idle timeout covers both.
 - **A GET without `limit` or `Range` returns one page** of at most 1000 rows
   rather than the whole table (see [Shaping results](#shaping-results)).
 - **Client errors are `400`, not `500`.** Unknown columns, bad identifiers,
@@ -206,11 +210,12 @@ Prefer: count=exact                 # adds the total to Content-Range and answer
 `select` supports Go's adapting-column syntax (`alias:col`, `col::type`,
 `alias:col::type`); names and cast types are validated.
 
-A GET that names no `limit`, `offset` or `Range` returns the first 1000 rows
-and says so with `Content-Range: 0-999/*` (and `Range-Unit: items`). Page
-through with `limit` and `offset` or a `Range` header; an explicit range is
-honoured exactly as asked, including `limit=-1` or `Range: 0-` for
-"everything". Without `Prefer: count=exact` the total after the `/` is `*`;
+A GET that names neither `limit` nor `Range` returns the first 1000 rows and
+says so with `Content-Range: 0-999/*` (and `Range-Unit: items`). Page through
+with `limit` and `offset` or a `Range` header; an explicit range is honoured
+exactly as asked, including `limit=-1` or `Range: 0-` for "everything". An
+`offset` on its own is ignored, as in Go: it only applies together with a
+`limit`, so `?offset=1000` alone is still the first page. Without `Prefer: count=exact` the total after the `/` is `*`;
 with it, it is the number of rows the filters match, not the page.
 
 ### What the API does not restrict
