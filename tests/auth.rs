@@ -4,6 +4,7 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode};
 use common::*;
 use jsonwebtoken::Algorithm;
+use sqlite_rest_rs::db::Db;
 
 #[tokio::test]
 async fn missing_authorization_is_401() {
@@ -256,18 +257,82 @@ async fn empty_token_file_fails_closed() {
     let status = resp.status();
     let body = body_json(resp.into_body()).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert_eq!(body["message"], "auth token file is empty");
+    assert_eq!(body["message"], "Internal Server Error");
 }
 
-/// A token without `exp` is accepted: static tokens carrying only `sub` are a
-/// supported workflow, matching the Go implementation (jwt/v5 does not require
-/// the claim).
+/// A token file that becomes readable by other local users after startup —
+/// a rotation that recreates it with default permissions — is refused from
+/// that moment on, not only when the server boots.
+#[cfg(unix)]
 #[tokio::test]
-async fn token_without_exp_is_accepted() {
+async fn token_file_opened_to_others_after_startup_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = books_env(&["books"]);
+    let ok = send(env.app(), get("/books", &env.bearer())).await;
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    std::fs::write(env.token_file.path(), b"topsecret").unwrap();
+    std::fs::set_permissions(
+        env.token_file.path(),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    let resp = send(env.app(), get("/books", &env.bearer())).await;
+    let status = resp.status();
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"message": "Internal Server Error"})
+    );
+
+    // Tightened again: serving resumes without a restart.
+    std::fs::set_permissions(
+        env.token_file.path(),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let ok = send(env.app(), get("/books", &env.bearer())).await;
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+/// A token without `exp` never expires. That is the Go behaviour and the
+/// default here, kept for static tokens; `--require-exp` opts out of it.
+#[tokio::test]
+async fn token_without_exp_is_accepted_unless_required() {
+    // Default: accepted.
     let env = books_env(&["books"]);
     let auth = format!("Bearer {}", env.mint(&serde_json::json!({"sub": "u1"})));
     let resp = send(env.app(), get("/books", &auth)).await;
     assert_eq!(resp.status(), StatusCode::OK);
+
+    // `--require-exp`: refused, with a hint that says what is missing.
+    let env = make_env_exp_required(
+        &["books"],
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT);",
+    );
+    for claims in [
+        serde_json::json!({"sub": "u1"}),
+        serde_json::json!({"sub": "u1", "iat": 1}),
+    ] {
+        let auth = format!("Bearer {}", env.mint(&claims));
+        let resp = send(env.app(), get("/books", &auth)).await;
+        let status = resp.status();
+        let body = body_json(resp.into_body()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{claims}: {body}");
+        assert_eq!(body["hint"], "token is missing required claim exp");
+    }
+
+    // With an `exp` the token is judged on it, as always.
+    for (seconds, expected) in [(3600, StatusCode::OK), (-60, StatusCode::UNAUTHORIZED)] {
+        let auth = format!(
+            "Bearer {}",
+            env.mint(&serde_json::json!({"sub": "u1", "exp": now_plus(seconds)}))
+        );
+        let resp = send(env.app(), get("/books", &auth)).await;
+        assert_eq!(resp.status(), expected, "exp in {seconds}s");
+    }
 }
 
 /// `exp` carries no maximum lifetime: a token expiring years out is accepted,
@@ -310,21 +375,52 @@ async fn expired_and_early_tokens_are_rejected_without_leeway() {
     assert_eq!(body["hint"], "token is not valid yet");
 }
 
-/// A token file that cannot be read is the server's fault, not the client's.
+/// No `5xx` body carries the fault's own text: it names files, drivers and
+/// I/O, which is the operator's to read in the log, not the client's. Two
+/// different internal faults are forced here — an unreadable token file and
+/// a write to a read-only database — and both answer the same fixed body.
 #[tokio::test]
-async fn missing_token_file_is_a_server_fault() {
+async fn internal_errors_answer_with_a_fixed_body() {
+    let generic = serde_json::json!({"message": "Internal Server Error"});
+
+    // Fault 1: the token file is gone, so its stat fails with the path in it.
     let env = books_env(&["books"]);
     std::fs::remove_file(env.token_file.path()).unwrap();
-
     let resp = send(env.app(), get("/books", &env.bearer())).await;
     let status = resp.status();
     let body = body_json(resp.into_body()).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert!(
-        body["message"]
-            .as_str()
-            .unwrap()
-            .contains("failed to stat auth token file"),
-        "{body}"
+    assert_eq!(body, generic);
+    for leak in ["auth token file", "failed to stat", "os error", ".tmp"] {
+        assert!(!body.to_string().contains(leak), "{leak}: {body}");
+    }
+
+    // Fault 2: a database opened read-only is written to.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("books.db");
+    Db::open(path.to_str().unwrap(), 1)
+        .unwrap()
+        .execute_sql("CREATE TABLE books (id INTEGER);")
+        .unwrap();
+    let env = make_env_on(
+        Db::open(&format!("file:{}?mode=ro", path.display()), 1).unwrap(),
+        &["books"],
+        "",
     );
+    let resp = send(
+        env.app(),
+        json_req("POST", "/books", &env.bearer(), r#"{"id":1}"#),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp.into_body()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body, generic);
+    for leak in ["readonly", "sqlite", "books.db", ".tmp"] {
+        assert!(!body.to_string().contains(leak), "{leak}: {body}");
+    }
+
+    // The response is otherwise a regular one of this API.
+    let resp = send(env.app(), get("/books", &env.bearer())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
 }

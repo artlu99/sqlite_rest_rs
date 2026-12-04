@@ -1,8 +1,9 @@
 use crate::error::{AppResult, ServerError};
-use crate::query::CompiledQuery;
-use crate::query::filter::{decode_query_pairs, parse_filters_from_query};
+use crate::query::filter::{CompiledParam, parse_filters_from_query};
 use crate::query::ident::{quote_ident, validate_ident};
-use axum::http::{HeaderMap, Uri};
+use crate::query::{CompiledQuery, RequestQuery};
+use axum::http::HeaderMap;
+use rusqlite::types::Value as SqlValue;
 
 #[derive(Debug, Clone, Copy)]
 pub struct LimitOffset {
@@ -10,76 +11,110 @@ pub struct LimitOffset {
     pub offset: i64,
 }
 
-pub fn compile_select(table: &str, uri: &Uri, headers: &HeaderMap) -> AppResult<CompiledQuery> {
-    let table = quote_ident(table)?;
-    let columns = select_columns(uri)?;
-    let mut sql = format!("select {} from {table}", columns.join(", "));
-    let mut params = Vec::new();
+/// Rows returned to a GET that names no `limit`, `offset` or `Range`. Without
+/// it a single request would pull a whole table into memory, however large;
+/// the page is advertised in `Content-Range` so clients can page through.
+/// An explicit limit, including a negative "no limit", is honoured as asked.
+pub const DEFAULT_PAGE_SIZE: i64 = 1000;
 
-    let filters = parse_filters_from_query(uri)?;
-    if !filters.is_empty() {
-        let mut exprs = Vec::new();
-        for f in filters {
-            exprs.push(f.expr);
-            params.extend(f.values);
-        }
+const DEFAULT_PAGE: LimitOffset = LimitOffset {
+    limit: Some(DEFAULT_PAGE_SIZE),
+    offset: 0,
+};
+
+/// Everything a GET needs from its table name, query string and headers,
+/// decoded and validated once per request.
+#[derive(Debug, Clone)]
+pub struct SelectParams {
+    table: String,
+    columns: Vec<String>,
+    filters: Vec<CompiledParam>,
+    order: Vec<String>,
+    range: LimitOffset,
+}
+
+impl SelectParams {
+    /// Checked in the order the request is read — table, select list,
+    /// filters, order, then range — so a request with several faults always
+    /// reports the same one.
+    pub fn parse(table: &str, query: &RequestQuery, headers: &HeaderMap) -> AppResult<Self> {
+        Ok(Self {
+            table: quote_ident(table)?,
+            columns: select_columns(query)?,
+            filters: parse_filters_from_query(query)?,
+            order: order_clauses(query)?,
+            range: limit_offset(query, headers)?.unwrap_or(DEFAULT_PAGE),
+        })
+    }
+}
+
+pub fn compile_select(params: &SelectParams) -> CompiledQuery {
+    let mut sql = format!("select {} from {}", params.columns.join(", "), params.table);
+    let mut bound = Vec::new();
+
+    if !params.filters.is_empty() {
         sql.push_str(" where ");
-        sql.push_str(&exprs.join(" and "));
+        sql.push_str(&filter_clause(&params.filters, &mut bound));
     }
 
-    let order = order_clauses(uri)?;
-    if !order.is_empty() {
+    if !params.order.is_empty() {
         sql.push_str(" order by ");
-        sql.push_str(&order.join(", "));
+        sql.push_str(&params.order.join(", "));
     }
 
-    if let Some(lo) = limit_offset(uri, headers)? {
-        match lo.limit {
-            Some(limit) => sql.push_str(&format!(" limit {limit}")),
-            // Unbounded range: SQLite treats negative limit as no bound.
-            None => sql.push_str(" limit -1"),
-        }
-        if lo.offset != 0 {
-            sql.push_str(&format!(" offset {}", lo.offset));
-        }
+    match params.range.limit {
+        Some(limit) => sql.push_str(&format!(" limit {limit}")),
+        // Unbounded range: SQLite treats negative limit as no bound.
+        None => sql.push_str(" limit -1"),
+    }
+    if params.range.offset != 0 {
+        sql.push_str(&format!(" offset {}", params.range.offset));
     }
 
-    Ok(CompiledQuery::new(sql, params))
+    CompiledQuery::new(sql, bound)
 }
 
-pub fn compile_exact_count(table: &str, uri: &Uri) -> AppResult<CompiledQuery> {
-    let table = quote_ident(table)?;
-    let mut sql = format!("select count(1) from {table}");
-    let mut params = Vec::new();
-    let filters = parse_filters_from_query(uri)?;
-    if !filters.is_empty() {
-        let mut exprs = Vec::new();
-        for f in filters {
-            exprs.push(f.expr);
-            params.extend(f.values);
-        }
+/// `select count(1) from <table>` over the same filters. The range does not
+/// apply: the count is of every row the filters match.
+pub fn compile_exact_count(params: &SelectParams) -> CompiledQuery {
+    let mut sql = format!("select count(1) from {}", params.table);
+    let mut bound = Vec::new();
+    if !params.filters.is_empty() {
         sql.push_str(" where ");
-        sql.push_str(&exprs.join(" and "));
+        sql.push_str(&filter_clause(&params.filters, &mut bound));
     }
-    Ok(CompiledQuery::new(sql, params))
+    CompiledQuery::new(sql, bound)
 }
 
-pub fn compile_content_range(uri: &Uri, headers: &HeaderMap, total: &str) -> Option<String> {
-    let lo = limit_offset(uri, headers).ok().flatten()?;
+/// `Content-Range` for the page the select returns, in PostgREST's form.
+pub fn compile_content_range(params: &SelectParams, total: &str) -> String {
+    let lo = params.range;
     let unbound = lo.limit.is_none_or(|limit| limit <= 0);
     if unbound {
-        Some(format!("0-*/{total}"))
+        format!("0-*/{total}")
     } else {
         let end = lo
             .offset
             .saturating_add(lo.limit.unwrap_or(0))
             .saturating_sub(1);
-        Some(format!("{}-{end}/{total}", lo.offset))
+        format!("{}-{end}/{total}", lo.offset)
     }
 }
 
-fn select_columns(uri: &Uri) -> AppResult<Vec<String>> {
-    let Some(raw) = query_param(uri, "select") else {
+/// The filters joined with `and`, collecting their bound values in order.
+fn filter_clause(filters: &[CompiledParam], bound: &mut Vec<SqlValue>) -> String {
+    let exprs: Vec<&str> = filters
+        .iter()
+        .map(|filter| {
+            bound.extend(filter.values.iter().cloned());
+            filter.expr.as_str()
+        })
+        .collect();
+    exprs.join(" and ")
+}
+
+fn select_columns(query: &RequestQuery) -> AppResult<Vec<String>> {
+    let Some(raw) = query.get("select") else {
         return Ok(vec!["*".to_string()]);
     };
     if raw.is_empty() {
@@ -147,8 +182,8 @@ fn select_result_column(part: &str) -> AppResult<String> {
     }
 }
 
-fn order_clauses(uri: &Uri) -> AppResult<Vec<String>> {
-    let Some(raw) = query_param(uri, "order") else {
+fn order_clauses(query: &RequestQuery) -> AppResult<Vec<String>> {
+    let Some(raw) = query.get("order") else {
         return Ok(vec![]);
     };
     if raw.is_empty() {
@@ -208,7 +243,8 @@ fn translate_nulls(s: &str) -> AppResult<&'static str> {
     }
 }
 
-fn limit_offset(uri: &Uri, headers: &HeaderMap) -> AppResult<Option<LimitOffset>> {
+/// The range a GET asked for, or `None` when it named none.
+fn limit_offset(query: &RequestQuery, headers: &HeaderMap) -> AppResult<Option<LimitOffset>> {
     // Go's Header.Get returns "" for a missing *or* empty-valued header and
     // treats both as "no range"; fall through to query params either way.
     if let Some(range) = headers
@@ -216,12 +252,12 @@ fn limit_offset(uri: &Uri, headers: &HeaderMap) -> AppResult<Option<LimitOffset>
         .and_then(|v| v.to_str().ok())
         .filter(|v| !v.is_empty())
     {
-        return limit_offset_from_range(range);
+        return limit_offset_from_range(range).map(Some);
     }
-    limit_offset_from_query(uri)
+    limit_offset_from_query(query)
 }
 
-fn limit_offset_from_range(range: &str) -> AppResult<Option<LimitOffset>> {
+fn limit_offset_from_range(range: &str) -> AppResult<LimitOffset> {
     let mut parts = range.splitn(2, '-');
     let start = parts.next().unwrap_or_default();
     let Some(end) = parts.next() else {
@@ -232,26 +268,26 @@ fn limit_offset_from_range(range: &str) -> AppResult<Option<LimitOffset>> {
     let offset = parse_int_strconv(start)?;
     if end.is_empty() {
         // No upper bound, per https://www.sqlite.org/lang_select.html#limitoffset
-        return Ok(Some(LimitOffset {
+        return Ok(LimitOffset {
             limit: Some(-1),
             offset,
-        }));
+        });
     }
     let to = parse_int_strconv(end)?;
-    Ok(Some(LimitOffset {
+    Ok(LimitOffset {
         limit: Some(to.wrapping_sub(offset).wrapping_add(1)),
         offset,
-    }))
+    })
 }
 
-fn limit_offset_from_query(uri: &Uri) -> AppResult<Option<LimitOffset>> {
+fn limit_offset_from_query(query: &RequestQuery) -> AppResult<Option<LimitOffset>> {
     // Match Go: an absent or empty `limit` disables limit *and* offset.
-    let Some(limit_raw) = query_param(uri, "limit").filter(|v| !v.is_empty()) else {
+    let Some(limit_raw) = query.get("limit").filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    let limit = parse_int_strconv(&limit_raw)?;
-    let offset = match query_param(uri, "offset") {
-        Some(v) if !v.is_empty() => parse_int_strconv(&v)?,
+    let limit = parse_int_strconv(limit_raw)?;
+    let offset = match query.get("offset") {
+        Some(v) if !v.is_empty() => parse_int_strconv(v)?,
         _ => 0,
     };
     Ok(Some(LimitOffset {
@@ -278,65 +314,128 @@ fn parse_int_strconv(s: &str) -> AppResult<i64> {
     }
 }
 
-// Go's URL.Query().Get/Has match parameter names exactly.
-fn query_param(uri: &Uri, name: &str) -> Option<String> {
-    let query = uri.query()?;
-    decode_query_pairs(query)
-        .into_iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::{HeaderValue, StatusCode};
 
+    /// What `GET {uri}` compiles to.
+    fn select(uri: &str, headers: &HeaderMap) -> AppResult<CompiledQuery> {
+        let uri: axum::http::Uri = uri.parse().unwrap();
+        let query = RequestQuery::parse(&uri);
+        Ok(compile_select(&SelectParams::parse("t", &query, headers)?))
+    }
+
+    fn content_range_of(uri: &str, headers: &HeaderMap, total: &str) -> String {
+        let uri: axum::http::Uri = uri.parse().unwrap();
+        let query = RequestQuery::parse(&uri);
+        let params = SelectParams::parse("t", &query, headers).unwrap();
+        compile_content_range(&params, total)
+    }
+
     #[test]
     fn rejects_subquery_in_select() {
-        let uri: Uri = "/t?select=(select%202)".parse().unwrap();
-        let err = compile_select("t", &uri, &HeaderMap::new()).unwrap_err();
-        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        let err = select("/t?select=(select%202)", &HeaderMap::new()).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.hint.unwrap().contains("invalid identifier"));
     }
 
     #[test]
     fn order_direction_is_whitelisted() {
-        let uri: Uri = "/t?order=id.desc--".parse().unwrap();
-        let err = compile_select("t", &uri, &HeaderMap::new()).unwrap_err();
-        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        let err = select("/t?order=id.desc--", &HeaderMap::new()).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
 
-        let uri: Uri = "/t?order=id.asc.nullsfirst".parse().unwrap();
-        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
-        assert_eq!(q.sql, "select * from \"t\" order by \"id\" asc nulls first");
+        let q = select("/t?order=id.asc.nullsfirst", &HeaderMap::new()).unwrap();
+        assert_eq!(
+            q.sql,
+            "select * from \"t\" order by \"id\" asc nulls first limit 1000"
+        );
     }
 
     #[test]
     fn encoded_and_empty_query_values_match_go() {
-        let uri: Uri = "/t?select=title%2Cid".parse().unwrap();
-        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
-        assert_eq!(q.sql, "select \"title\", \"id\" from \"t\"");
+        let q = select("/t?select=title%2Cid", &HeaderMap::new()).unwrap();
+        assert_eq!(q.sql, "select \"title\", \"id\" from \"t\" limit 1000");
 
-        let uri: Uri = "/t?id=".parse().unwrap();
-        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
-        assert_eq!(q.sql, "select * from \"t\"");
+        let q = select("/t?id=", &HeaderMap::new()).unwrap();
+        assert_eq!(q.sql, "select * from \"t\" limit 1000");
 
-        let uri: Uri = "/t?limit=".parse().unwrap();
-        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
-        assert_eq!(q.sql, "select * from \"t\"");
+        let q = select("/t?limit=", &HeaderMap::new()).unwrap();
+        assert_eq!(q.sql, "select * from \"t\" limit 1000");
 
-        let uri: Uri = "/t?limit=2&offset=".parse().unwrap();
-        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
+        let q = select("/t?limit=2&offset=", &HeaderMap::new()).unwrap();
         assert_eq!(q.sql, "select * from \"t\" limit 2");
     }
 
     #[test]
-    fn select_rename_and_cast_match_go() {
-        let uri: Uri = "/t?select=id_str:id::text,s::int,d_text:d".parse().unwrap();
-        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
+    fn a_get_without_a_range_gets_the_default_page() {
+        let headers = HeaderMap::new();
+
+        let q = select("/t", &headers).unwrap();
+        assert_eq!(q.sql, "select * from \"t\" limit 1000");
+        assert_eq!(content_range_of("/t", &headers, "*"), "0-999/*");
+
+        // An explicit range is honoured exactly as asked, unbounded ones too.
+        let q = select("/t?limit=2500000&offset=7", &headers).unwrap();
+        assert_eq!(q.sql, "select * from \"t\" limit 2500000 offset 7");
+        assert_eq!(
+            content_range_of("/t?limit=2500000&offset=7", &headers, "*"),
+            "7-2500006/*"
+        );
+
+        let q = select("/t?limit=-1", &headers).unwrap();
+        assert_eq!(q.sql, "select * from \"t\" limit -1");
+
+        let q = select("/t?limit=0", &headers).unwrap();
+        assert_eq!(q.sql, "select * from \"t\" limit 0");
+
+        // Like Go, an offset without a limit is not a range.
+        let q = select("/t?offset=5", &headers).unwrap();
+        assert_eq!(q.sql, "select * from \"t\" limit 1000");
+
+        let mut headers = HeaderMap::new();
+        headers.insert("range", HeaderValue::from_static("5-"));
+        let q = select("/t", &headers).unwrap();
+        assert_eq!(q.sql, "select * from \"t\" limit -1 offset 5");
+    }
+
+    #[test]
+    fn filters_and_their_values_stay_in_step() {
+        let q = select(
+            "/t?select=id&a=eq.1&or=(b.gt.2,c.in.(3,4))&limit=5",
+            &HeaderMap::new(),
+        )
+        .unwrap();
         assert_eq!(
             q.sql,
-            "select cast(\"id\" as text) as \"id_str\", cast(\"s\" as int) as \"s\", \"d\" as \"d_text\" from \"t\""
+            "select \"id\" from \"t\" where \"a\" = ? and (\"b\" > ? or \"c\" IN (?, ?)) limit 5"
+        );
+        assert_eq!(q.params.len(), 4);
+
+        // The count covers the same rows, without the range.
+        let uri: axum::http::Uri = "/t?select=id&a=eq.1&or=(b.gt.2,c.in.(3,4))&limit=5"
+            .parse()
+            .unwrap();
+        let query = RequestQuery::parse(&uri);
+        let params = SelectParams::parse("t", &query, &HeaderMap::new()).unwrap();
+        let count = compile_exact_count(&params);
+        assert_eq!(
+            count.sql,
+            "select count(1) from \"t\" where \"a\" = ? and (\"b\" > ? or \"c\" IN (?, ?))"
+        );
+        assert_eq!(count.params.len(), 4);
+    }
+
+    #[test]
+    fn select_rename_and_cast_match_go() {
+        let q = select(
+            "/t?select=id_str:id::text,s::int,d_text:d",
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            q.sql,
+            "select cast(\"id\" as text) as \"id_str\", cast(\"s\" as int) as \"s\", \"d\" as \"d_text\" from \"t\" limit 1000"
         );
 
         for bad in [
@@ -345,46 +444,43 @@ mod tests {
             "x--:id",
             "s::text%20dr%2Fop",
         ] {
-            let uri: Uri = format!("/t?select={bad}").parse().unwrap();
-            let err = compile_select("t", &uri, &HeaderMap::new()).unwrap_err();
-            assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST, "{bad}");
+            let err = select(&format!("/t?select={bad}"), &HeaderMap::new()).unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bad}");
         }
 
         // Multi-word types are allowed (Go parity: `cast(s as double precision)`
         // is valid SQLite); junk keyword pairs merely fail to prepare like Go.
-        let uri: Uri = "/t?select=s::double%20precision".parse().unwrap();
-        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
+        let q = select("/t?select=s::double%20precision", &HeaderMap::new()).unwrap();
         assert_eq!(
             q.sql,
-            "select cast(\"s\" as double precision) as \"s\" from \"t\""
+            "select cast(\"s\" as double precision) as \"s\" from \"t\" limit 1000"
         );
 
-        let uri: Uri = "/t?select=s::text%20drop".parse().unwrap();
-        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
-        assert_eq!(q.sql, "select cast(\"s\" as text drop) as \"s\" from \"t\"");
+        let q = select("/t?select=s::text%20drop", &HeaderMap::new()).unwrap();
+        assert_eq!(
+            q.sql,
+            "select cast(\"s\" as text drop) as \"s\" from \"t\" limit 1000"
+        );
     }
 
     #[test]
     fn content_range_negative_limit_is_unbound() {
-        let uri: Uri = "/t?limit=-1".parse().unwrap();
-        let range = compile_content_range(&uri, &HeaderMap::new(), "7").unwrap();
-        assert_eq!(range, "0-*/7");
-
-        let uri: Uri = "/t?limit=2".parse().unwrap();
-        let range = compile_content_range(&uri, &HeaderMap::new(), "7").unwrap();
-        assert_eq!(range, "0-1/7");
+        let headers = HeaderMap::new();
+        assert_eq!(content_range_of("/t?limit=-1", &headers, "7"), "0-*/7");
+        assert_eq!(content_range_of("/t?limit=2", &headers, "7"), "0-1/7");
     }
 
     #[test]
     fn content_range_large_offset_no_wrapping() {
-        let uri: Uri = "/t?limit=3&offset=9223372036854775806".parse().unwrap();
-        let range = compile_content_range(&uri, &HeaderMap::new(), "7").unwrap();
-        assert_eq!(range, "9223372036854775806-9223372036854775806/7");
+        let headers = HeaderMap::new();
+        assert_eq!(
+            content_range_of("/t?limit=3&offset=9223372036854775806", &headers, "7"),
+            "9223372036854775806-9223372036854775806/7"
+        );
 
         let mut headers = HeaderMap::new();
         headers.insert("range", "0-9223372036854775807".parse().unwrap());
-        let range = compile_content_range(&uri, &headers, "7").unwrap();
-        assert_eq!(range, "0-*/7");
+        assert_eq!(content_range_of("/t", &headers, "7"), "0-*/7");
     }
 
     #[test]
@@ -395,8 +491,7 @@ mod tests {
             "%2B99999999999999999999",
             "99999999999999999999",
         ] {
-            let uri: Uri = format!("/t?limit={bad}").parse().unwrap();
-            let err = compile_select("t", &uri, &HeaderMap::new()).unwrap_err();
+            let err = select(&format!("/t?limit={bad}"), &HeaderMap::new()).unwrap_err();
             assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bad}");
             assert!(
                 err.hint
@@ -410,37 +505,31 @@ mod tests {
 
     #[test]
     fn empty_parts_are_rejected() {
-        let uri: Uri = "/t?select=,".parse().unwrap();
-        let err = compile_select("t", &uri, &HeaderMap::new()).unwrap_err();
+        let err = select("/t?select=,", &HeaderMap::new()).unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.hint.unwrap(), "empty column in select list");
 
-        let uri: Uri = "/t?order=,".parse().unwrap();
-        let err = compile_select("t", &uri, &HeaderMap::new()).unwrap_err();
+        let err = select("/t?order=,", &HeaderMap::new()).unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.hint.unwrap(), "empty column in order list");
 
         // `order=id.` still has a trailing empty dir slot; the column is valid
         // so the dir keyword is empty and passes through.
-        let uri: Uri = "/t?order=id.".parse().unwrap();
-        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
-        assert_eq!(q.sql, "select * from \"t\" order by \"id\" ");
+        let q = select("/t?order=id.", &HeaderMap::new()).unwrap();
+        assert_eq!(q.sql, "select * from \"t\" order by \"id\"  limit 1000");
     }
 
     #[test]
     fn param_names_match_exactly() {
-        let uri: Uri = "/t?LIMIT=abc".parse().unwrap();
-        let q = compile_select("t", &uri, &HeaderMap::new()).unwrap();
-        assert_eq!(q.sql, "select * from \"t\"");
+        let q = select("/t?LIMIT=abc", &HeaderMap::new()).unwrap();
+        assert_eq!(q.sql, "select * from \"t\" limit 1000");
 
         // `limit=%` — the `%` is not a valid integer, so it is a 400.
-        let uri: Uri = "/t?limit=%".parse().unwrap();
-        let err = compile_select("t", &uri, &HeaderMap::new()).unwrap_err();
+        let err = select("/t?limit=%", &HeaderMap::new()).unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
 
         // `select=%` — `%` is not a valid identifier, so it is a 400.
-        let uri: Uri = "/t?select=%".parse().unwrap();
-        let err = compile_select("t", &uri, &HeaderMap::new()).unwrap_err();
+        let err = select("/t?select=%", &HeaderMap::new()).unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
@@ -448,8 +537,27 @@ mod tests {
     fn empty_range_header_falls_through_to_query_params() {
         let mut headers = HeaderMap::new();
         headers.insert("range", HeaderValue::from_static(""));
-        let uri: Uri = "/t?limit=2".parse().unwrap();
-        let q = compile_select("t", &uri, &headers).unwrap();
+        let q = select("/t?limit=2", &headers).unwrap();
         assert_eq!(q.sql, "select * from \"t\" limit 2");
+    }
+
+    #[test]
+    fn faults_are_reported_in_reading_order() {
+        // Table, then select list, then filters, then order, then range:
+        // whichever comes first is the one reported.
+        let cases = [
+            ("/t?select=%25&order=1x&limit=abc", "invalid identifier: %"),
+            ("/t?order=1x&limit=abc", "invalid identifier: 1x"),
+            ("/t?limit=abc", "invalid integer \"abc\": invalid syntax"),
+        ];
+        for (uri, hint) in cases {
+            let err = select(uri, &HeaderMap::new()).unwrap_err();
+            assert_eq!(err.hint.as_deref(), Some(hint), "{uri}");
+        }
+
+        // The table name comes first of all.
+        let query = RequestQuery::parse(&"/-t?limit=abc".parse().unwrap());
+        let err = SelectParams::parse("-t", &query, &HeaderMap::new()).unwrap_err();
+        assert_eq!(err.hint.as_deref(), Some("invalid identifier: -t"));
     }
 }

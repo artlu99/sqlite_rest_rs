@@ -3,6 +3,7 @@ mod common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
+use sqlite_rest_rs::query::DEFAULT_PAGE_SIZE;
 
 fn test_table_env() -> TestEnv {
     make_env(
@@ -678,5 +679,72 @@ async fn malformed_json_payload_is_unsupported_media_type() {
     for body in ["{not json", "[1,2]", "", "5"] {
         let resp = send(env.app(), patch(body)).await;
         assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+    }
+}
+
+/// A GET that names no `limit`/`Range` returns one page rather than the
+/// whole table, and says so in `Content-Range`. Explicit ranges — including
+/// the ones that mean "everything" — are honoured exactly as asked.
+#[tokio::test]
+async fn a_get_without_a_range_returns_one_default_page() {
+    let inserts: String = (1..=1005)
+        .map(|i| format!("INSERT INTO test (id) VALUES ({i});"))
+        .collect();
+    let env = make_env(
+        &["test"],
+        &format!("CREATE TABLE test (id INTEGER PRIMARY KEY); {inserts}"),
+    );
+    let auth = env.bearer();
+    let ids = |resp: axum::response::Response| async move {
+        body_json(resp.into_body())
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    let resp = send(env.app(), get("/test?order=id", &auth)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-999/*");
+    assert_eq!(resp.headers().get("Range-Unit").unwrap(), "items");
+    let page = ids(resp).await;
+    assert_eq!(page.len(), usize::try_from(DEFAULT_PAGE_SIZE).unwrap());
+    assert_eq!((page[0], *page.last().unwrap()), (1, 1000));
+
+    // The rest of the table is one explicit page away.
+    let resp = send(
+        env.app(),
+        get("/test?order=id&limit=1000&offset=1000", &auth),
+    )
+    .await;
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "1000-1999/*");
+    assert_eq!(ids(resp).await, [1001, 1002, 1003, 1004, 1005]);
+
+    // An exact count covers the whole table, not the page.
+    let resp = send(
+        env.app(),
+        Request::builder()
+            .uri("/test?order=id")
+            .header("Authorization", &auth)
+            .header("Prefer", "count=exact")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-999/1005");
+
+    for (uri, range, count) in [
+        ("/test?order=id&limit=5", "0-4/*", 5),
+        ("/test?order=id&limit=2000", "0-1999/*", 1005),
+        ("/test?order=id&limit=-1", "0-*/*", 1005),
+        ("/test?order=id&id=gt.1000", "0-999/*", 5),
+    ] {
+        let resp = send(env.app(), get(uri, &auth)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert_eq!(resp.headers().get("Content-Range").unwrap(), range, "{uri}");
+        assert_eq!(ids(resp).await.len(), count, "{uri}");
     }
 }

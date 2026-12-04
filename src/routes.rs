@@ -5,23 +5,22 @@ use crate::db::Db;
 use crate::error::{AppResult, ServerError};
 use crate::prefer::{CountMethod, ReturnMethod, parse_preference};
 use crate::query::{
-    compile_content_range, compile_delete, compile_exact_count, compile_insert, compile_select,
-    compile_update, compile_update_single,
+    RequestQuery, SelectParams, compile_content_range, compile_delete, compile_exact_count,
+    compile_insert, compile_select, compile_update, compile_update_single,
 };
 use crate::state::AppState;
-use crate::token_cache::TokenFileCache;
-use axum::body::Bytes;
+use crate::token_cache::{TokenFileCache, check_token_file};
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::{BytesRejection, FailedToBufferBody};
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router, middleware};
+use axum::{Router, middleware};
 use serde_json::{Map, Value as JsonValue};
-use std::fs;
 use std::net::SocketAddr;
-use std::path::Path as FsPath;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -60,71 +59,65 @@ pub fn build_app(config: ServeConfig) -> AppResult<App> {
                 .expect("auth enabled means a token file is configured"),
         )?;
     }
-    let db = Db::open(&config.db_dsn)?;
+    let db = Db::open(&config.db_dsn, config.db_pool_max)?;
     let state = Arc::new(AppState {
         db,
         allowlist: config.allowlist(),
         // Never read when auth is disabled; the cache only stats on read.
         token_cache: TokenFileCache::new(config.auth_token_file().cloned().unwrap_or_default()),
         auth_disabled: config.auth_disabled,
+        require_exp: config.require_exp,
     });
 
     let addr = parse_addr(&config.http_addr)?;
-    let router = api_router(state, config.verbose, &config.cors_origin);
+    let limits = HttpLimits {
+        max_body_bytes: config.max_body_bytes,
+        request_timeout: config.request_timeout(),
+    };
+    let router = api_router(state, limits, config.verbose, &config.cors_origin);
     Ok(App { router, addr })
 }
 
 pub fn build_test_app(state: Arc<AppState>) -> Router {
-    api_router(state, false, &[])
+    api_router(state, HttpLimits::default(), false, &[])
 }
 
 /// Like `build_test_app`, but with CORS origins for tests of the CORS layer.
 pub fn build_test_app_with_cors(state: Arc<AppState>, cors_origins: &[String]) -> Router {
-    api_router(state, false, cors_origins)
+    api_router(state, HttpLimits::default(), false, cors_origins)
 }
 
-/// Fail fast on a token file that would make authentication meaningless:
-/// empty, missing, or group/world-readable files are all fatal at startup.
-fn check_token_file(path: &FsPath) -> AppResult<()> {
-    match fs::metadata(path) {
-        Ok(meta) if meta.len() == 0 => Err(ServerError::internal(format!(
-            "--auth-token-file {} is empty: an empty secret lets anyone mint tokens",
-            path.display()
-        ))),
-        Ok(meta) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let mode = meta.mode();
-                if mode & 0o077 != 0 {
-                    return Err(ServerError::internal(format!(
-                        "--auth-token-file {} is group/world-readable (mode {:o}): \
-                         chmod 600 it so other local users cannot mint tokens",
-                        path.display(),
-                        mode & 0o777
-                    )));
-                }
-            }
-            Ok(())
+/// Like `build_test_app`, but with the HTTP limits a server would get from
+/// its flags, so tests can exercise the body cap and the request timeout.
+pub fn build_test_app_with_limits(state: Arc<AppState>, limits: HttpLimits) -> Router {
+    api_router(state, limits, false, &[])
+}
+
+/// Resource limits of the HTTP layer, applied to every route.
+#[derive(Debug, Clone, Copy)]
+pub struct HttpLimits {
+    /// Largest request body accepted on the write routes.
+    pub max_body_bytes: usize,
+    /// Total time budget for one request, body reads and database work
+    /// included.
+    pub request_timeout: Duration,
+}
+
+impl Default for HttpLimits {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: crate::config::DEFAULT_MAX_BODY_BYTES,
+            request_timeout: Duration::from_secs(crate::config::DEFAULT_REQUEST_TIMEOUT_SECS),
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Err(ServerError::internal(format!(
-                "--auth-token-file {} does not exist: requests cannot be authenticated until it is provisioned",
-                path.display()
-            )))
-        }
-        Err(err) => Err(ServerError::internal(format!(
-            "--auth-token-file {}: {err}",
-            path.display()
-        ))),
     }
 }
 
-/// Largest request body accepted on the write routes. A memory guard rather
-/// than a feature limit: set far above any realistic payload.
-pub const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
-
-fn api_router(state: Arc<AppState>, verbose: bool, cors_origins: &[String]) -> Router {
+fn api_router(
+    state: Arc<AppState>,
+    limits: HttpLimits,
+    verbose: bool,
+    cors_origins: &[String],
+) -> Router {
     let table_routes = Router::new()
         .route(
             "/{table}",
@@ -145,8 +138,16 @@ fn api_router(state: Arc<AppState>, verbose: bool, cors_origins: &[String]) -> R
 
     let mut router = Router::new()
         .merge(table_routes)
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(limits.max_body_bytes))
         .with_state(state);
+
+    // Inside CORS so that a timed-out request still carries the CORS headers
+    // a browser needs to read the 408, and outside everything else so that
+    // the whole of the request falls under the one budget.
+    let budget = limits.request_timeout;
+    router = router.layer(middleware::from_fn(move |req, next| {
+        request_timeout(req, next, budget)
+    }));
 
     if !cors_origins.is_empty() {
         let cors = if cors_origins.iter().any(|o| o == "*") {
@@ -168,11 +169,30 @@ fn api_router(state: Arc<AppState>, verbose: bool, cors_origins: &[String]) -> R
     router
 }
 
+/// One time budget per request. The handler future includes reading the
+/// request body, so a client that announces a body and then stops sending is
+/// answered rather than waited on; hyper's own header read timeout covers a
+/// request head that never completes. When the budget runs out the handler is
+/// dropped, which cancels everything still waiting on it. Work already handed
+/// to a blocking thread (a SQLite call) runs to completion on its own.
+async fn request_timeout(req: Request, next: middleware::Next, budget: Duration) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    match tokio::time::timeout(budget, next.run(req)).await {
+        Ok(response) => response,
+        Err(_) => {
+            tracing::warn!(%method, path, budget_secs = budget.as_secs(), "request timed out");
+            ServerError::request_timeout().into_response()
+        }
+    }
+}
+
 /// Body of a write request that declared a JSON content type.
 ///
 /// Checks `Content-Type` before reading anything, so an unsupported media type
 /// is reported without pulling the body in, and renders the size limit as the
-/// regular JSON error shape instead of axum's plain-text rejection.
+/// regular JSON error shape instead of axum's plain-text rejection. The limit
+/// itself is axum's `DefaultBodyLimit` (see [`HttpLimits::max_body_bytes`]).
 pub struct JsonPayload(pub Bytes);
 
 impl<S: Send + Sync> FromRequest<S> for JsonPayload {
@@ -225,6 +245,19 @@ pub(crate) fn security_headers(headers: &mut HeaderMap) {
     );
 }
 
+/// Headers of every response with a JSON body. Remote consumers' SDKs gate
+/// JSON decoding on `Content-Type`, so it is declared even where Go omits it
+/// (intentional divergence, see README).
+fn json_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    security_headers(&mut headers);
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers
+}
+
 fn parse_addr(raw: &str) -> AppResult<SocketAddr> {
     // Go default ":8080" means all interfaces; normalize for Rust SocketAddr.
     let normalized = if let Some(port) = raw.strip_prefix(':') {
@@ -243,36 +276,35 @@ async fn handle_select(
     uri: Uri,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let select = compile_select(&table, &uri, &headers)?;
-    let rows = state.db_query_maps(select).await?;
+    // The query string is decoded once and validated in full up front; the
+    // count and the `Content-Range` header reuse the same parsed request.
+    let query = RequestQuery::parse(&uri);
+    let params = SelectParams::parse(&table, &query, &headers)?;
+    let rows = state.db_query_json(compile_select(&params)).await?;
 
     // Go parses preferences only after the select has run, so an invalid
     // query surfaces before an invalid Prefer header does.
     let preference = parse_preference(&headers)?;
 
-    let mut response_headers = HeaderMap::new();
-    response_headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    security_headers(&mut response_headers);
-
     let mut status = StatusCode::OK;
     let mut total = "*".to_string();
     if preference.count == CountMethod::Exact {
         status = StatusCode::PARTIAL_CONTENT;
-        let count_q = compile_exact_count(&table, &uri)?;
-        total = state.db_query_count(count_q).await?.to_string();
-    }
-    if let Some(range) = compile_content_range(&uri, &headers, &total) {
-        response_headers.insert("Range-Unit", HeaderValue::from_static("items"));
-        response_headers.insert(
-            "Content-Range",
-            HeaderValue::from_str(&range).map_err(ServerError::internal)?,
-        );
+        total = state
+            .db_query_count(compile_exact_count(&params))
+            .await?
+            .to_string();
     }
 
-    Ok((status, response_headers, Json(rows)).into_response())
+    let mut response_headers = json_headers();
+    response_headers.insert("Range-Unit", HeaderValue::from_static("items"));
+    response_headers.insert(
+        "Content-Range",
+        HeaderValue::from_str(&compile_content_range(&params, &total))
+            .map_err(ServerError::internal)?,
+    );
+
+    Ok((status, response_headers, Body::from(rows)).into_response())
 }
 
 async fn handle_insert(
@@ -284,10 +316,10 @@ async fn handle_insert(
 ) -> AppResult<Response> {
     let preference = parse_preference(&headers)?;
     let rows = parse_payload_rows(&body.0)?;
-    let compiled = compile_insert(&table, &uri, &rows, preference)?;
+    let compiled = compile_insert(&table, &RequestQuery::parse(&uri), &rows, preference)?;
 
     if preference.return_method == ReturnMethod::Representation {
-        let returned = state.db_query_maps(compiled).await?;
+        let returned = state.db_query_json(compiled).await?;
         return Ok(json_status(StatusCode::CREATED, returned));
     }
 
@@ -304,10 +336,10 @@ async fn handle_update(
 ) -> AppResult<Response> {
     let preference = parse_preference(&headers)?;
     let row = parse_payload_object(&body.0)?;
-    let compiled = compile_update(&table, &uri, &row, false, preference)?;
+    let compiled = compile_update(&table, &RequestQuery::parse(&uri), &row, false, preference)?;
 
     if preference.return_method == ReturnMethod::Representation {
-        let returned = state.db_query_maps(compiled).await?;
+        let returned = state.db_query_json(compiled).await?;
         return Ok(json_status(StatusCode::ACCEPTED, returned));
     }
 
@@ -324,10 +356,10 @@ async fn handle_update_single(
 ) -> AppResult<Response> {
     let preference = parse_preference(&headers)?;
     let row = parse_payload_object(&body.0)?;
-    let compiled = compile_update_single(&table, &uri, &row, preference)?;
+    let compiled = compile_update_single(&table, &RequestQuery::parse(&uri), &row, preference)?;
 
     if preference.return_method == ReturnMethod::Representation {
-        let returned = state.db_query_maps(compiled).await?;
+        let returned = state.db_query_json(compiled).await?;
         return Ok(json_status(StatusCode::OK, returned));
     }
 
@@ -342,10 +374,10 @@ async fn handle_delete(
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let preference = parse_preference(&headers)?;
-    let compiled = compile_delete(&table, &uri, preference)?;
+    let compiled = compile_delete(&table, &RequestQuery::parse(&uri), preference)?;
 
     if preference.return_method == ReturnMethod::Representation {
-        let returned = state.db_query_maps(compiled).await?;
+        let returned = state.db_query_json(compiled).await?;
         return Ok(json_status(StatusCode::ACCEPTED, returned));
     }
 
@@ -400,19 +432,15 @@ fn ensure_json_content_type(headers: &HeaderMap) -> AppResult<()> {
     Ok(())
 }
 
-/// Every response — success and error, with or without a body — declares the
-/// API's media type. Remote consumers' SDKs gate JSON decoding on the header;
-/// an empty 201/202/405 without `Content-Type` fails client-side even when
-/// the status is correct. Go omits the header on empty bodies (intentional
-/// divergence, see README).
+/// A response with no body: the media type is still declared.
 fn empty_status(status: StatusCode) -> Response {
-    let mut headers = HeaderMap::new();
-    security_headers(&mut headers);
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    (status, headers).into_response()
+    (status, json_headers()).into_response()
+}
+
+/// A response whose body is JSON text that was serialized upstream, row by
+/// row, rather than built as `serde_json::Value`s first.
+fn json_status(status: StatusCode, body: Vec<u8>) -> Response {
+    (status, json_headers(), Body::from(body)).into_response()
 }
 
 /// Go's mux answers 405 with an empty body when the path matches a table
@@ -422,14 +450,4 @@ fn empty_status(status: StatusCode) -> Response {
 /// 405, matching Go.
 async fn method_not_allowed() -> Response {
     empty_status(StatusCode::METHOD_NOT_ALLOWED)
-}
-
-fn json_status(status: StatusCode, body: impl serde::Serialize) -> Response {
-    let mut headers = HeaderMap::new();
-    security_headers(&mut headers);
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    (status, headers, Json(body)).into_response()
 }

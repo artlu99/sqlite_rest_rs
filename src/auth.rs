@@ -18,7 +18,7 @@ struct Claims {
 /// with `WithValidMethods` only. No claim is required — static tokens carrying
 /// only `sub` are accepted — `exp`/`nbf` are validated when present with zero
 /// leeway, and `aud`/`iss`/`sub`/`iat` are never compared against expected
-/// values.
+/// values. `--require-exp` is the opt-in divergence: it makes `exp` required.
 pub async fn require_jwt(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     req: Request,
@@ -47,8 +47,8 @@ pub async fn require_jwt(
     }
 
     let secret = state.token_cache.read()?;
-    // An empty secret is an empty HMAC key: anyone could mint tokens. Startup
-    // refuses an empty token file; this covers a file truncated while running.
+    // The cache refuses an empty file when it reads it; this covers a file
+    // truncated between that stat and the read that follows.
     if secret.is_empty() {
         tracing::error!("auth token file is empty; refusing requests");
         return Err(ServerError::internal("auth token file is empty"));
@@ -60,6 +60,11 @@ pub async fn require_jwt(
     // checked when present, leeway is zero (an expired token is rejected
     // immediately), and no audience/issuer/subject is expected.
     validation.required_spec_claims.clear();
+    // `--require-exp` opts out of the static-token workflow: a token that
+    // carries no `exp` is then refused instead of living forever.
+    if state.require_exp {
+        validation.required_spec_claims.insert("exp".to_string());
+    }
     validation.validate_exp = true;
     validation.validate_nbf = true;
     validation.leeway = 0;

@@ -38,8 +38,12 @@ curl -s -H "Authorization: Bearer $AUTH_TOKEN" 'http://127.0.0.1:8080/books?pric
 | `--http-addr` | `127.0.0.1:8080` | listen address |
 | `--verbose` | off | log every request with the HTTP trace layer |
 | `--db-dsn` | required | SQLite database file, or a SQLite `file:` URI (see below) |
+| `--db-pool-max` | `8` | SQLite connections kept open (1–256); in-memory databases always get 1 |
+| `--max-body-bytes` | `10485760` (10 MiB) | largest request body accepted on the write routes |
+| `--request-timeout-secs` | `30` | total time budget for one request, body reads and database work included |
 | `--auth-token-file` | required unless `--auth-disabled` | HMAC secret for HS256/384/512 JWT; hot-reloaded on mtime change |
 | `--auth-disabled` | off | disable JWT auth entirely — local testing only, mutually exclusive with `--auth-token-file` |
+| `--require-exp` | off | refuse tokens that carry no `exp` claim |
 | `--security-allow-table` | empty (deny all) | comma-separated tables/views |
 | `--cors-origin` | empty (CORS off) | comma-separated allowed origins, or `*` for any |
 
@@ -51,6 +55,28 @@ such as `bookstore.sqlite3?_journal_mode=WAL` is not a file name here.
 
 Graceful shutdown on SIGINT **and** SIGTERM.
 
+### Connections and journaling
+
+Requests run on a pool of SQLite connections (`--db-pool-max`) rather than one
+at a time. A writable database file is switched to **WAL journaling** at
+startup, which is what lets readers and the writer work at the same time; the
+mode is stored in the file and stays until something switches it back. That
+has consequences worth knowing:
+
+- Recent commits can sit in `books.db-wal` rather than in `books.db`. Copying
+  the database file alone while the server runs can lose them: back up with
+  `sqlite3 books.db ".backup backup.db"` (or `VACUUM INTO`), or stop the
+  server first.
+- `books.db-wal` and `books.db-shm` appear next to the database, and are
+  removed when the last connection closes cleanly.
+- A database the server cannot switch — a read-only file, or a filesystem
+  without shared memory — is served on its rollback journal instead, where
+  readers queue behind the writer. The start-up log line says `wal=false`.
+
+Read-only opens (`mode=ro`) are never converted. An in-memory database is
+private to the connection that opened it, so it always gets a pool of one
+whatever `--db-pool-max` says.
+
 ## Authentication
 
 Requests carry `Authorization: Bearer <jwt>`, signed (HS256, HS384 or HS512)
@@ -59,8 +85,11 @@ without a trailing newline (`printf 'topsecret' > test.token`).
 
 **The token file must be private.** On Unix, a file readable by group or other
 users (`mode & 0o077`) is refused at startup with an error — `chmod 600` it.
-An empty or missing token file is also a fatal startup error. These checks
-are deliberate: an exposed secret lets any local user mint tokens.
+The same check runs on every request, so a rotation that recreates the file
+with wider permissions makes requests fail with `500` (and a line in the log)
+until the file is tightened again. An empty or missing token file is also a
+fatal startup error. These checks are deliberate: an exposed secret lets any
+local user mint tokens.
 
 ### Token validity policy
 
@@ -68,6 +97,8 @@ Token validation matches the Go implementation exactly (a `golang-jwt/v5`
 parser created with `WithValidMethods` only):
 
 - No claim is required — a static token carrying only `sub` is accepted.
+  `--require-exp` opts out of exactly this: tokens without `exp` are then
+  refused with `401`, hint `token is missing required claim exp`.
 - `exp` and `nbf` are honoured when present: an expired or not-yet-valid token
   gets `401`. There is **no leeway** for clock skew; an expiry in the past is
   rejected immediately, like Go.
@@ -133,16 +164,28 @@ Values are always bound as parameters; table and column names are validated
   `on_conflict`, filter columns and payload keys. Anything else is a
   `400 invalid identifier` before SQL is built.
 - **Unknown columns fail loudly.** A name that matches no column is a
-  `500 no such column` in every slot, including filters — a typo such as
+  `400 no such column` in every slot, including filters — a typo such as
   `?status=eq.open` is an error, not a query that silently matches nothing.
 - **Filter nesting is capped** at 200 levels of `and(...)` / `or(...)` groups
   and `not.` prefixes; deeper queries get `400 query nesting is too deep`.
-- **Request bodies are capped** at 100 MiB; larger payloads get
-  `413 {"message":"Payload Too Large"}`. (Bodies are held in memory.)
+- **Request bodies are capped** at 10 MiB (`--max-body-bytes`); larger payloads
+  get `413 {"message":"Payload Too Large"}` as soon as the limit is crossed,
+  without reading the rest. (Bodies are held in memory.)
+- **Every request has a time budget**, 30 s by default
+  (`--request-timeout-secs`), body reads and database work included. A request
+  that outruns it gets `408 {"message":"Request Timeout"}`: a client that
+  announces a body and never finishes sending it is dropped, not waited on.
+  Database work that has already started cannot be stopped, so a `408` on a
+  write means its outcome is unknown — as with any timeout, check before
+  retrying.
+- **A GET without `limit` or `Range` returns one page** of at most 1000 rows
+  rather than the whole table (see [Shaping results](#shaping-results)).
 - **Client errors are `400`, not `500`.** Unknown columns, bad identifiers,
   constraint violations (foreign-key / unique / check), and invalid integers all
   return `400 Bad Request` with SQLite's message text. Only genuine server
-  faults (locking, I/O, disk) return `500`. The compiled SQL is never echoed.
+  faults (locking, I/O, disk) return `500`, and those carry a fixed body —
+  `{"message":"Internal Server Error"}` — with the details in the server log.
+  The compiled SQL is never echoed.
 - **Values keep their SQLite type.** Writes bind JSON numbers as integers or
   reals, strings as text, `null` as NULL, and nested objects/arrays as JSON
   text. Reads return integers, reals, text, NULL, and BLOBs as base64 strings;
@@ -157,11 +200,28 @@ Values are always bound as parameters; table and column names are validated
 ?order=id.asc.nullsfirst            # asc|desc + nullsfirst|nullslast
 ?limit=10&offset=20
 Range: 0-9                          # same as limit/offset, via header
-Prefer: count=exact                 # adds Content-Range and answers 206
+Prefer: count=exact                 # adds the total to Content-Range and answers 206
 ```
 
 `select` supports Go's adapting-column syntax (`alias:col`, `col::type`,
 `alias:col::type`); names and cast types are validated.
+
+A GET that names no `limit`, `offset` or `Range` returns the first 1000 rows
+and says so with `Content-Range: 0-999/*` (and `Range-Unit: items`). Page
+through with `limit` and `offset` or a `Range` header; an explicit range is
+honoured exactly as asked, including `limit=-1` or `Range: 0-` for
+"everything". Without `Prefer: count=exact` the total after the `/` is `*`;
+with it, it is the number of rows the filters match, not the page.
+
+### What the API does not restrict
+
+Any authenticated token can read **and write** every table on the allowlist,
+including a `PATCH` or `DELETE` with no filter, which updates or removes every
+row. The allowlist grants read and write together, as in the Go implementation;
+`--auth-disabled` leaves the allowlist as the only control at all. Treat the
+bearer token as full access to the allowlisted tables, and leave tables that
+must stay read-only off the allowlist or serve their database with a read-only
+`file:` URI.
 
 ## Writes
 
@@ -203,11 +263,19 @@ and keeps its request shapes. Where it differs on purpose:
   that only worked because constraints were ignored will start rejecting
   writes.
 - **`gte` and `lte`** are accepted as aliases of `ge` and `le`.
-- **Identifiers are validated, unknown columns fail loudly, filter nesting is
-  capped at 200, bodies at 100 MiB, and error messages omit the SQL** (see
-  [Limits and safety](#limits-and-safety)). Go interpolates identifiers into
-  SQL raw, accepts unbounded nesting and bodies, and lets SQLite's
-  double-quoted-string fallback turn an unknown column into a string literal.
+- **Limits are enforced** (see [Limits and safety](#limits-and-safety)):
+  identifiers are validated, unknown columns fail loudly, filter nesting is
+  capped at 200, bodies at 10 MiB (`--max-body-bytes`), every request has a
+  time budget, a GET without a range is paged at 1000 rows, and error
+  responses omit the SQL — `5xx` bodies are fixed. Go interpolates
+  identifiers into SQL raw, accepts unbounded nesting, bodies and result sets,
+  and lets SQLite's double-quoted-string fallback turn an unknown column into
+  a string literal.
+- **Requests run on a pool of connections** in WAL journaling mode, so reads
+  do not queue behind writes. Go relies on `database/sql`'s pool and whatever
+  journal mode the file already has.
+- **`--require-exp`** can make the `exp` claim mandatory. Go has no such
+  switch: a token without `exp` is valid forever.
 - **`ilike`** emulates case-insensitivity with `lower(col) LIKE lower(?)`; there
   is no `ILIKE` in SQLite.
 - **Errors are `application/json` without a trailing newline**; Go answers

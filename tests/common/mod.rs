@@ -7,10 +7,13 @@ use http_body_util::BodyExt;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use sqlite_rest_rs::db::Db;
-use sqlite_rest_rs::routes::{build_test_app, build_test_app_with_cors};
+use sqlite_rest_rs::routes::{
+    HttpLimits, build_test_app, build_test_app_with_cors, build_test_app_with_limits,
+};
 use sqlite_rest_rs::state::AppState;
 use sqlite_rest_rs::token_cache::TokenFileCache;
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 use tower::ServiceExt;
@@ -46,6 +49,11 @@ impl TestEnv {
             self.state.clone(),
             &origins.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
         )
+    }
+
+    /// The same routes with the HTTP limits a server takes from its flags.
+    pub fn app_with_limits(&self, limits: HttpLimits) -> Router {
+        build_test_app_with_limits(self.state.clone(), limits)
     }
 
     pub fn bearer(&self) -> String {
@@ -95,15 +103,72 @@ impl TestEnv {
     }
 }
 
+/// An environment over a private in-memory database: one connection, since
+/// no other connection could see its tables. Most tests want exactly that.
 pub fn make_env(allow: &[&str], schema_sql: &str) -> TestEnv {
-    let token_file = NamedTempFile::new().unwrap();
-    let secret = b"topsecret".to_vec();
-    std::fs::write(token_file.path(), &secret).unwrap();
+    env_with(
+        Db::open_in_memory().unwrap(),
+        allow,
+        schema_sql,
+        false,
+        false,
+    )
+}
 
-    let db = Db::open_in_memory().unwrap();
+/// Env with JWT auth disabled (`--auth-disabled`).
+pub fn make_env_no_auth(allow: &[&str], schema_sql: &str) -> TestEnv {
+    env_with(
+        Db::open_in_memory().unwrap(),
+        allow,
+        schema_sql,
+        true,
+        false,
+    )
+}
+
+/// Env with `--require-exp`: tokens must carry an `exp` claim.
+pub fn make_env_exp_required(allow: &[&str], schema_sql: &str) -> TestEnv {
+    env_with(
+        Db::open_in_memory().unwrap(),
+        allow,
+        schema_sql,
+        false,
+        true,
+    )
+}
+
+/// Env over a file-backed database in `dir`, where the connection pool and
+/// WAL journalling apply, as they do for a real server.
+pub fn make_env_on_disk(dir: &Path, pool_max: usize, allow: &[&str], schema_sql: &str) -> TestEnv {
+    let target = dir.join("test.db");
+    env_with(
+        Db::open(target.to_str().unwrap(), pool_max).unwrap(),
+        allow,
+        schema_sql,
+        false,
+        false,
+    )
+}
+
+/// An environment over a database the test opened itself.
+pub fn make_env_on(db: Db, allow: &[&str], schema_sql: &str) -> TestEnv {
+    env_with(db, allow, schema_sql, false, false)
+}
+
+fn env_with(
+    db: Db,
+    allow: &[&str],
+    schema_sql: &str,
+    auth_disabled: bool,
+    require_exp: bool,
+) -> TestEnv {
     if !schema_sql.is_empty() {
         db.execute_sql(schema_sql).unwrap();
     }
+
+    let token_file = NamedTempFile::new().unwrap();
+    let secret = b"topsecret".to_vec();
+    std::fs::write(token_file.path(), &secret).unwrap();
 
     let state = Arc::new(AppState {
         db,
@@ -111,8 +176,10 @@ pub fn make_env(allow: &[&str], schema_sql: &str) -> TestEnv {
             .iter()
             .map(|s| (*s).to_string())
             .collect::<HashSet<_>>(),
+        // Never read when auth is disabled; the cache only stats on read.
         token_cache: TokenFileCache::new(token_file.path()),
-        auth_disabled: false,
+        auth_disabled,
+        require_exp,
     });
 
     let token = encode(
@@ -132,30 +199,6 @@ pub fn make_env(allow: &[&str], schema_sql: &str) -> TestEnv {
     }
 }
 
-/// Env with JWT auth disabled (`--auth-disabled`): no token file at all.
-pub fn make_env_no_auth(allow: &[&str], schema_sql: &str) -> TestEnv {
-    let db = Db::open_in_memory().unwrap();
-    if !schema_sql.is_empty() {
-        db.execute_sql(schema_sql).unwrap();
-    }
-
-    let state = Arc::new(AppState {
-        db,
-        allowlist: allow
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect::<HashSet<_>>(),
-        token_cache: TokenFileCache::new(""),
-        auth_disabled: true,
-    });
-
-    TestEnv {
-        state,
-        token: String::new(),
-        token_file: NamedTempFile::new().unwrap(),
-    }
-}
-
 pub fn books_env(allow: &[&str]) -> TestEnv {
     make_env(
         allow,
@@ -170,6 +213,19 @@ pub fn books_env(allow: &[&str]) -> TestEnv {
 
 pub async fn body_bytes(body: Body) -> axum::body::Bytes {
     body.collect().await.unwrap().to_bytes()
+}
+
+/// A request body that delivers `first` and then never ends — a client that
+/// announced more and stopped sending. Kept alive for as long as the returned
+/// body is.
+pub fn stalling_body(first: &[u8]) -> Body {
+    use futures_util::StreamExt as _;
+    let first = Ok(first.to_vec());
+    let chunks =
+        futures_util::stream::once(async move { first }).chain(futures_util::stream::pending::<
+            Result<Vec<u8>, std::io::Error>,
+        >());
+    Body::from_stream(chunks)
 }
 
 pub async fn body_json(body: Body) -> serde_json::Value {

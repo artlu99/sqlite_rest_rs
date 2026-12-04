@@ -3,7 +3,7 @@
 mod common;
 
 use proptest::prelude::*;
-use sqlite_rest_rs::query::{compile_select, parse_query_clauses};
+use sqlite_rest_rs::query::{RequestQuery, SelectParams, compile_select, parse_query_clauses};
 
 /// Every piece of compiled SQL must be a quoted identifier, an SQL keyword,
 /// a comparison operator, an integer, a bound-parameter marker, or `*`.
@@ -109,8 +109,10 @@ proptest! {
 
         let raw = format!("/t?{}", params.join("&"));
         let uri = raw.parse::<axum::http::Uri>().unwrap();
-        if let Ok(compiled) = compile_select("t", &uri, &axum::http::HeaderMap::new()) {
-            assert_pieces_valid(&compiled.sql);
+        let query = RequestQuery::parse(&uri);
+        let headers = axum::http::HeaderMap::new();
+        if let Ok(params) = SelectParams::parse("t", &query, &headers) {
+            assert_pieces_valid(&compile_select(&params).sql);
         }
     }
 

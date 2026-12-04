@@ -1033,6 +1033,7 @@ dependencies = [
  "axum",
  "clap",
  "form_urlencoded",
+ "futures-util",
  "http-body-util",
  "jsonwebtoken",
  "proptest",

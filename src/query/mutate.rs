@@ -1,16 +1,15 @@
 use crate::error::{AppResult, ServerError};
 use crate::prefer::{Preference, ResolutionMethod, ReturnMethod};
-use crate::query::CompiledQuery;
-use crate::query::filter::{decode_query_pairs, parse_filters_from_query};
+use crate::query::filter::parse_filters_from_query;
 use crate::query::ident::quote_ident;
-use axum::http::Uri;
+use crate::query::{CompiledQuery, RequestQuery};
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value as JsonValue};
 use std::collections::BTreeSet;
 
 pub fn compile_insert(
     table: &str,
-    uri: &Uri,
+    query: &RequestQuery,
     rows: &[Map<String, JsonValue>],
     preference: Preference,
 ) -> AppResult<CompiledQuery> {
@@ -39,7 +38,7 @@ pub fn compile_insert(
     match preference.resolution {
         ResolutionMethod::None => {}
         ResolutionMethod::IgnoreDuplicates | ResolutionMethod::MergeDuplicates => {
-            let conflict_cols = on_conflict_columns(uri)?;
+            let conflict_cols = on_conflict_columns(query)?;
             let conflict_clause = if conflict_cols.is_empty() {
                 String::new()
             } else {
@@ -90,7 +89,7 @@ pub fn compile_insert(
 
 pub fn compile_update(
     table: &str,
-    uri: &Uri,
+    query: &RequestQuery,
     row: &Map<String, JsonValue>,
     require_filter: bool,
     preference: Preference,
@@ -109,7 +108,7 @@ pub fn compile_update(
     }
 
     let mut sql = format!("update {table_sql} set {}", sets.join(", "));
-    let filters = parse_filters_from_query(uri)?;
+    let filters = parse_filters_from_query(query)?;
     if require_filter && filters.is_empty() {
         return Err(ServerError::bad_request(
             "expect to specify primary key query",
@@ -134,18 +133,22 @@ pub fn compile_update(
 
 pub fn compile_update_single(
     table: &str,
-    uri: &Uri,
+    query: &RequestQuery,
     row: &Map<String, JsonValue>,
     preference: Preference,
 ) -> AppResult<CompiledQuery> {
-    compile_update(table, uri, row, true, preference)
+    compile_update(table, query, row, true, preference)
 }
 
-pub fn compile_delete(table: &str, uri: &Uri, preference: Preference) -> AppResult<CompiledQuery> {
+pub fn compile_delete(
+    table: &str,
+    query: &RequestQuery,
+    preference: Preference,
+) -> AppResult<CompiledQuery> {
     let table_sql = quote_ident(table)?;
     let mut sql = format!("delete from {table_sql}");
     let mut params = Vec::new();
-    let filters = parse_filters_from_query(uri)?;
+    let filters = parse_filters_from_query(query)?;
     if !filters.is_empty() {
         let mut exprs = Vec::new();
         for f in filters {
@@ -161,11 +164,8 @@ pub fn compile_delete(table: &str, uri: &Uri, preference: Preference) -> AppResu
     Ok(CompiledQuery::new(sql, params))
 }
 
-fn on_conflict_columns(uri: &Uri) -> AppResult<Vec<String>> {
-    let Some(query) = uri.query() else {
-        return Ok(vec![]);
-    };
-    for (key, value) in decode_query_pairs(query) {
+fn on_conflict_columns(query: &RequestQuery) -> AppResult<Vec<String>> {
+    for (key, value) in query.pairs() {
         if key == "on_conflict" {
             // Go gates on `v != ""` before splitting; empty value -> no clause.
             if value.is_empty() {

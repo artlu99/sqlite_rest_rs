@@ -3,18 +3,15 @@
 //! validation rules are pinned where they bite instead of only on the happy path.
 mod common;
 
-use axum::Router;
 use axum::body::Body;
-use axum::extract::DefaultBodyLimit;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
-use axum::routing::post;
 use common::*;
 use serde_json::{Value, json};
 use sqlite_rest_rs::db::Db;
 use sqlite_rest_rs::query::{CompiledQuery, MAX_FILTER_NESTING};
-use sqlite_rest_rs::routes::JsonPayload;
-use std::time::{SystemTime, UNIX_EPOCH};
+use sqlite_rest_rs::routes::HttpLimits;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn test_table() -> TestEnv {
     make_env(
@@ -439,29 +436,38 @@ async fn multi_megabyte_payloads_are_accepted() {
 
 #[tokio::test]
 async fn oversized_payload_is_413_in_the_json_error_shape() {
-    // The real limit is far too large to send in a test; a tiny router with
-    // the same extractor proves the rejection is rendered by our error type.
-    async fn echo(JsonPayload(body): JsonPayload) -> String {
-        body.len().to_string()
-    }
-    let app = Router::new()
-        .route("/echo", post(echo))
-        .layer(DefaultBodyLimit::max(64));
+    let env = test_table();
+    // The default is 10 MiB, far too large to bother sending; the real
+    // routes with a tiny limit exercise the same code path.
+    const LIMIT: usize = 64;
+    let app = env.app_with_limits(HttpLimits {
+        max_body_bytes: LIMIT,
+        ..HttpLimits::default()
+    });
 
-    let post = |content_type: &str, body: &str| {
+    let post = |content_type: &'static str, body: Body| {
         Request::builder()
             .method("POST")
-            .uri("/echo")
+            .uri("/test")
+            .header("Authorization", env.bearer())
             .header("Content-Type", content_type)
-            .body(Body::from(body.to_string()))
+            .body(body)
             .unwrap()
     };
 
-    let resp = send(app.clone(), post("application/json", "hello")).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(body_bytes(resp.into_body()).await, "5");
+    let resp = send(
+        app.clone(),
+        post("application/json", Body::from(r#"{"id":4,"name":"hello"}"#)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
 
-    let resp = send(app.clone(), post("application/json", &"y".repeat(65))).await;
+    // One byte over: refused as the regular JSON error, before it is parsed.
+    let resp = send(
+        app.clone(),
+        post("application/json", Body::from("y".repeat(LIMIT + 1))),
+    )
+    .await;
     let status = resp.status();
     let body = body_json(resp.into_body()).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -469,8 +475,92 @@ async fn oversized_payload_is_413_in_the_json_error_shape() {
 
     // Content type is judged before the body is read: an unsupported type
     // is a 415 even when the body is also too large.
-    let resp = send(app, post("text/plain", &"y".repeat(65))).await;
+    let resp = send(
+        app.clone(),
+        post("text/plain", Body::from("y".repeat(LIMIT + 1))),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // "Quickly" means without the rest of the request: a body that is over
+    // the limit and then never ends is still refused.
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(
+            app,
+            post("application/json", stalling_body(&[b'x'; LIMIT + 1])),
+        ),
+    )
+    .await
+    .expect("the refusal must not wait for the body to end");
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Nothing above the valid insert was written.
+    let rows = body_json(
+        send(env.app(), get("/test?select=id&order=id", &env.bearer()))
+            .await
+            .into_body(),
+    )
+    .await;
+    assert_eq!(rows.as_array().unwrap().len(), 4);
+}
+
+// ---------------------------------------------------------------------------
+// Request timeout
+// ---------------------------------------------------------------------------
+
+/// A client that announces a body and then stops sending gets its 408 once
+/// the budget runs out. In-process this shows the request future completing
+/// on its own; `tests/process.rs` shows the same over a real socket.
+#[tokio::test]
+async fn a_request_that_never_completes_is_cut_off() {
+    let env = test_table();
+    let limits = HttpLimits {
+        request_timeout: Duration::from_millis(100),
+        ..HttpLimits::default()
+    };
+    let app = env.app_with_limits(limits);
+
+    // A POST whose body starts arriving and then stops, forever.
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(
+            app,
+            Request::builder()
+                .method("POST")
+                .uri("/test")
+                .header("Authorization", env.bearer())
+                .header("Content-Type", "application/json")
+                .body(stalling_body(b"{\"id\":"))
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("the timeout must answer a stalled request");
+
+    assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "application/json"
+    );
+    assert_eq!(
+        resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        body_json(resp.into_body()).await,
+        json!({"message": "Request Timeout"})
+    );
+
+    // The stalled request left nothing behind: the same routes still serve
+    // an ordinary request. Given a comfortable budget, because what is being
+    // checked is the routes, not this machine's speed.
+    let resp = send(env.app(), get("/test?select=id&order=id", &env.bearer())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp.into_body()).await.as_array().unwrap().len(),
+        3
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -523,10 +613,26 @@ async fn sqlite_errors_name_the_problem_without_echoing_the_statement() {
 // ---------------------------------------------------------------------------
 
 fn pragma(db: &Db, name: &str) -> Value {
-    let rows = db
-        .query_maps(&CompiledQuery::new(format!("pragma {name}"), vec![]))
+    let json = db
+        .query_json(&CompiledQuery::new(format!("pragma {name}"), vec![]))
         .unwrap();
-    Value::Object(rows[0].clone())
+    let rows: Vec<Value> = serde_json::from_slice(&json).unwrap();
+    rows.into_iter().next().unwrap()
+}
+
+/// A rollback-journal database made by something other than this server.
+fn plain_database(path: &std::path::Path) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("CREATE TABLE t (x);")
+        .unwrap();
+}
+
+fn journal_mode(path: &std::path::Path) -> String {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap()
 }
 
 #[test]
@@ -535,14 +641,17 @@ fn opening_a_file_applies_connection_settings() {
     let path = dir.path().join("books.db");
     let target = path.to_str().unwrap();
 
-    // Opening creates the file...
+    // Opening creates the file, with the pool that was asked for...
     assert!(!path.exists());
-    let db = Db::open(target).unwrap();
+    let db = Db::open(target, 4).unwrap();
     assert!(path.exists());
+    assert_eq!(db.pool_size(), 4);
 
-    // ...with foreign keys enforced and writers waiting for locks.
+    // ...with foreign keys enforced, writers waiting for locks, and readers
+    // and the writer no longer blocking each other.
     assert_eq!(pragma(&db, "foreign_keys"), json!({"foreign_keys": 1}));
     assert_eq!(pragma(&db, "busy_timeout"), json!({"timeout": 5000}));
+    assert_eq!(pragma(&db, "journal_mode"), json!({"journal_mode": "wal"}));
     db.execute_sql(
         "CREATE TABLE parent (id INTEGER PRIMARY KEY);
          CREATE TABLE child (parent INTEGER REFERENCES parent(id));",
@@ -560,7 +669,74 @@ fn opening_a_file_applies_connection_settings() {
 #[test]
 fn opening_in_memory_applies_the_same_settings() {
     let db = Db::open_in_memory().unwrap();
+    assert_eq!(db.pool_size(), 1);
     assert_eq!(pragma(&db, "foreign_keys"), json!({"foreign_keys": 1}));
+    assert_eq!(pragma(&db, "busy_timeout"), json!({"timeout": 5000}));
+    // WAL needs its sidecar files; an in-memory database keeps its own mode.
+    assert_eq!(
+        pragma(&db, "journal_mode"),
+        json!({"journal_mode": "memory"})
+    );
+}
+
+/// WAL is persistent: it is what lets pooled readers and the writer run at
+/// once. A database this server cannot switch is left exactly as it is.
+#[test]
+fn wal_is_enabled_only_where_the_server_can_write() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Read-only: the file is not touched, and the server still reads it.
+    let path = dir.path().join("plain.db");
+    plain_database(&path);
+    let db = Db::open(&format!("file:{}?mode=ro", path.display()), 2).unwrap();
+    assert_eq!(
+        pragma(&db, "journal_mode"),
+        json!({"journal_mode": "delete"})
+    );
+    assert_eq!(
+        db.query_json(&CompiledQuery::new("select * from t", vec![]))
+            .unwrap(),
+        b"[]"
+    );
+    drop(db);
+    assert_eq!(journal_mode(&path), "delete");
+
+    // In-memory by URI: one connection, no WAL to speak of.
+    let db = Db::open("file:books?mode=memory&cache=shared", 4).unwrap();
+    assert_eq!(db.pool_size(), 1);
+    assert_eq!(
+        pragma(&db, "journal_mode"),
+        json!({"journal_mode": "memory"})
+    );
+}
+
+/// Not being able to switch to WAL is not fatal: the server opens the
+/// database on its rollback journal, as it did before WAL was introduced.
+#[cfg(unix)]
+#[test]
+fn a_database_that_cannot_switch_to_wal_still_opens() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plain.db");
+    plain_database(&path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let db = Db::open(path.to_str().unwrap(), 2).unwrap();
+    assert_eq!(
+        pragma(&db, "journal_mode"),
+        json!({"journal_mode": "delete"})
+    );
+    assert_eq!(pragma(&db, "foreign_keys"), json!({"foreign_keys": 1}));
+    assert_eq!(
+        db.query_json(&CompiledQuery::new("select * from t", vec![]))
+            .unwrap(),
+        b"[]"
+    );
+
+    // A write is the server's fault to report.
+    let err = db.execute_sql("INSERT INTO t VALUES (1)").unwrap_err();
+    assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(err.message.contains("readonly"), "{}", err.message);
 }
 
 #[test]
@@ -568,15 +744,15 @@ fn read_only_uris_open_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("books.db");
     let target = path.to_str().unwrap();
-    Db::open(target).unwrap();
+    Db::open(target, 1).unwrap();
 
-    let db = Db::open(&format!("file:{target}?mode=ro")).unwrap();
+    let db = Db::open(&format!("file:{target}?mode=ro"), 1).unwrap();
     let err = db.execute_sql("CREATE TABLE t (x)").unwrap_err();
     assert!(err.message.contains("readonly"), "{}", err.message);
 
     // A read-only open never creates the file.
     let missing = dir.path().join("missing.db");
-    let err = Db::open(&format!("file:{}?mode=ro", missing.display())).unwrap_err();
+    let err = Db::open(&format!("file:{}?mode=ro", missing.display()), 1).unwrap_err();
     assert!(!missing.exists());
     assert!(err.message.contains("unable to open"), "{}", err.message);
 }
@@ -587,7 +763,7 @@ fn targets_that_would_not_mean_what_they_say_are_refused() {
     // database literally called `books.db?_journal_mode=WAL` and serve that.
     let dir = tempfile::tempdir().unwrap();
     let dsn = dir.path().join("books.db?_journal_mode=WAL");
-    let err = Db::open(dsn.to_str().unwrap()).unwrap_err();
+    let err = Db::open(dsn.to_str().unwrap(), 1).unwrap_err();
     assert!(
         err.message.contains("file:books.db?mode=ro"),
         "{}",
@@ -595,6 +771,6 @@ fn targets_that_would_not_mean_what_they_say_are_refused() {
     );
     assert!(!dsn.exists());
 
-    let err = Db::open("").unwrap_err();
+    let err = Db::open("", 1).unwrap_err();
     assert!(err.message.contains("empty"), "{}", err.message);
 }

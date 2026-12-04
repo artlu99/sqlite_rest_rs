@@ -17,8 +17,16 @@ const BIN: &str = env!("CARGO_BIN_EXE_sqlite_rest_rs");
 struct Server {
     child: Child,
     port: u16,
-    /// Start-up log; kept alive so it can be read if the server dies early.
-    _log: tempfile::NamedTempFile,
+    /// The server's stdout and stderr, as one log: `tracing` writes request
+    /// and start-up lines to stdout, fatal errors to stderr. Kept alive so it
+    /// can be read while the server runs or if it dies early.
+    log: tempfile::NamedTempFile,
+}
+
+impl Server {
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.log.path()).unwrap()
+    }
 }
 
 impl Drop for Server {
@@ -36,12 +44,15 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Run the real binary with the given database target and fail if it exits
-/// before it starts listening.
-fn start(db_target: &str, token_file: &Path) -> Server {
+/// Run the real binary with the given database target and token file, plus
+/// any extra flags, and fail if it exits before it starts listening.
+fn start(db_target: &str, token_file: &Path, extra_args: &[&str]) -> Server {
     let port = free_port();
     let log = tempfile::NamedTempFile::new().unwrap();
+    // One file description for both streams, so their lines interleave in the
+    // order the server wrote them.
     let log_file = log.reopen().unwrap();
+    let log_stdout = log_file.try_clone().unwrap();
 
     // From here on the child is owned by `Server`, so every exit path (early
     // exit, panic) reaps it.
@@ -58,26 +69,58 @@ fn start(db_target: &str, token_file: &Path) -> Server {
                 "--http-addr",
                 &format!("127.0.0.1:{port}"),
             ])
-            .stdout(Stdio::null())
+            .args(extra_args)
+            .stdout(Stdio::from(log_stdout))
             .stderr(Stdio::from(log_file))
             .spawn()
             .unwrap(),
         port,
-        _log: log,
+        log,
     };
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if let Some(status) = server.child.try_wait().unwrap() {
-            let err = std::fs::read_to_string(server._log.path()).unwrap();
-            panic!("server exited early with {status}: {err}");
+            panic!("server exited early with {status}: {}", server.log());
         }
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return server;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    panic!("server did not start listening");
+    panic!("server did not start listening: {}", server.log());
+}
+
+/// Everything the server sends on a connection until it is closed. The close
+/// can arrive as a reset: a server that answers without having read the whole
+/// request (a timed-out body) drops the socket with data still queued, which
+/// the peer sees as `ECONNRESET` rather than a quiet end of stream.
+fn read_until_closed(stream: &mut TcpStream) -> String {
+    let mut response = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => response.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+/// The server log without `tracing`'s ANSI colour codes, which it emits
+/// whether or not stdout is a terminal.
+fn plain_log(server: &Server) -> String {
+    let mut plain = String::with_capacity(server.log().len());
+    let mut in_escape = false;
+    for ch in server.log().chars() {
+        match ch {
+            '\x1b' => in_escape = true,
+            'm' if in_escape => in_escape = false,
+            _ if !in_escape => plain.push(ch),
+            _ => {}
+        }
+    }
+    plain
 }
 
 /// One raw HTTP/1.1 request over TCP; returns the status line.
@@ -117,14 +160,14 @@ fn server_survives_deeply_nested_filters() {
     let (dir, token, token_file) = credentials();
     let db = dir.path().join("books.db");
     let target = db.to_str().unwrap();
-    Db::open(target)
+    Db::open(target, 1)
         .unwrap()
         .execute_sql(
             "CREATE TABLE test (id INTEGER PRIMARY KEY); INSERT INTO test (id) VALUES (1);",
         )
         .unwrap();
 
-    let mut server = start(target, &token_file);
+    let mut server = start(target, &token_file, &[]);
     for depth in [3_000, 10_000] {
         let chain = format!("{}(id.eq.1)", "not.".repeat(depth));
         let status = request(
@@ -216,7 +259,7 @@ fn empty_db_target_is_refused_at_startup() {
 fn read_only_uri_starts_and_serves_reads_only() {
     let (dir, token, token_file) = credentials();
     let db = dir.path().join("books.db");
-    Db::open(db.to_str().unwrap())
+    Db::open(db.to_str().unwrap(), 1)
         .unwrap()
         .execute_sql(
             "CREATE TABLE test (id INTEGER PRIMARY KEY); INSERT INTO test (id) VALUES (1);",
@@ -224,7 +267,7 @@ fn read_only_uri_starts_and_serves_reads_only() {
         .unwrap();
 
     let uri = format!("file:{}?mode=ro", db.display());
-    let server = start(&uri, &token_file);
+    let server = start(&uri, &token_file, &[]);
 
     let status = request(server.port, "GET", "/test?select=id", &token, "");
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
@@ -293,6 +336,112 @@ fn empty_token_file_is_refused_at_startup() {
     assert!(err.contains("is empty"), "{err}");
 }
 
+/// A client that announces a request body and then stops sending is answered
+/// with 408 once `--request-timeout-secs` runs out, instead of holding its
+/// connection and handler for as long as it cares to wait. Before the timeout
+/// existed this request simply hung.
+#[test]
+fn a_stalled_request_body_is_reaped_by_the_timeout() {
+    let (dir, token, token_file) = credentials();
+    let db = dir.path().join("books.db");
+    let target = db.to_str().unwrap();
+    Db::open(target, 1)
+        .unwrap()
+        .execute_sql("CREATE TABLE test (id INTEGER PRIMARY KEY);")
+        .unwrap();
+
+    let mut server = start(target, &token_file, &["--request-timeout-secs", "1"]);
+
+    // A POST whose body is announced as 500 bytes, of which 6 ever arrive.
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let started = Instant::now();
+    write!(
+        stream,
+        "POST /test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: 500\r\n\r\n{{\"id\":"
+    )
+    .unwrap();
+    let response = read_until_closed(&mut stream);
+    assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+    // HTTP/1 writes header names in lower-case.
+    let headers = response.to_ascii_lowercase();
+    assert!(
+        headers.contains("content-type: application/json"),
+        "{response}"
+    );
+    assert!(
+        headers.contains("x-content-type-options: nosniff"),
+        "{response}"
+    );
+    assert!(
+        response.contains(r#"{"message":"Request Timeout"}"#),
+        "{response}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(9),
+        "took {:?}; the budget is one second",
+        started.elapsed()
+    );
+
+    // The server is no worse for it.
+    assert!(server.child.try_wait().unwrap().is_none(), "server exited");
+    let status = request(server.port, "GET", "/test?select=id", &token, "");
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+}
+
+/// The server starts with its defaults over a file database, which puts it in
+/// WAL mode with the default pool.
+#[test]
+fn a_file_database_is_served_from_wal_with_the_default_pool() {
+    let (dir, token, token_file) = credentials();
+    let db = dir.path().join("books.db");
+    let target = db.to_str().unwrap();
+    Db::open(target, 1)
+        .unwrap()
+        .execute_sql(
+            "CREATE TABLE test (id INTEGER PRIMARY KEY); INSERT INTO test (id) VALUES (1);",
+        )
+        .unwrap();
+
+    let server = start(target, &token_file, &["--db-pool-max", "3"]);
+    let status = request(server.port, "GET", "/test?select=id", &token, "");
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+
+    // WAL keeps committed transactions in a sidecar file until a checkpoint.
+    assert!(db.with_extension("db-wal").exists(), "no -wal file");
+    // The start-up log tells the operator what it opened.
+    let log = plain_log(&server);
+    assert!(log.contains("pool=3 wal=true"), "{log}");
+}
+
+/// A token without `exp` is refused once `--require-exp` is set.
+#[test]
+fn require_exp_is_enforced_by_the_real_binary() {
+    let (dir, token, token_file) = credentials();
+    let target = dir.path().join("books.db");
+    let target = target.to_str().unwrap();
+    Db::open(target, 1)
+        .unwrap()
+        .execute_sql("CREATE TABLE test (id INTEGER PRIMARY KEY);")
+        .unwrap();
+
+    // `token` carries `exp`; one without it is accepted by default.
+    let env = make_env(&[], "");
+    let without_exp = env.mint(&serde_json::json!({"sub": "u1"}));
+    let server = start(target, &token_file, &[]);
+    let ok = request(server.port, "GET", "/test?select=id", &without_exp, "");
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+
+    let server = start(target, &token_file, &["--require-exp"]);
+    let refused = request(server.port, "GET", "/test?select=id", &without_exp, "");
+    assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+    let ok = request(server.port, "GET", "/test?select=id", &token, "");
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+}
+
 /// The binary reports its own name and the crate version from Cargo.toml.
 #[test]
 fn binary_reports_its_own_version() {
@@ -303,4 +452,27 @@ fn binary_reports_its_own_version() {
         stdout.trim(),
         format!("sqlite_rest_rs {}", env!("CARGO_PKG_VERSION"))
     );
+}
+
+/// The new flags are there for operators to find.
+#[test]
+fn binary_documents_its_flags() {
+    let output = Command::new(BIN)
+        .arg("serve")
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for flag in [
+        "--db-pool-max",
+        "--max-body-bytes",
+        "--request-timeout-secs",
+        "--require-exp",
+    ] {
+        assert!(
+            stdout.contains(flag),
+            "{flag} missing from --help:\n{stdout}"
+        );
+    }
 }

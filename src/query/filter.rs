@@ -10,6 +10,35 @@ pub struct CompiledParam {
     pub values: Vec<SqlValue>,
 }
 
+/// A request's query string, decoded once and shared by everything that reads
+/// it: filters, `select`, `order`, `limit`, `offset` and `on_conflict`.
+#[derive(Debug, Default, Clone)]
+pub struct RequestQuery {
+    pairs: Vec<(String, String)>,
+}
+
+impl RequestQuery {
+    pub fn parse(uri: &Uri) -> Self {
+        Self {
+            pairs: uri.query().map(decode_query_pairs).unwrap_or_default(),
+        }
+    }
+
+    /// First value of the parameter named exactly `name`, or `None` when it
+    /// is absent. Names match case-sensitively, like Go's `URL.Query().Get`.
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+        self.pairs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Every pair, in the order the request carried them.
+    pub(crate) fn pairs(&self) -> &[(String, String)] {
+        &self.pairs
+    }
+}
+
 const RESERVED: &[&str] = &["select", "order", "limit", "offset", "on_conflict"];
 
 /// Maximum nesting of `and(` / `or(` groups and `not.` prefixes. Far above any
@@ -24,18 +53,15 @@ pub(crate) fn decode_query_pairs(query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn parse_filters_from_query(uri: &Uri) -> AppResult<Vec<CompiledParam>> {
+pub fn parse_filters_from_query(query: &RequestQuery) -> AppResult<Vec<CompiledParam>> {
     let mut out = Vec::new();
-    let Some(query) = uri.query() else {
-        return Ok(out);
-    };
 
     // Go skips empty values after decoding: `?id=` produces no clause.
-    for (key, value) in decode_query_pairs(query) {
+    for (key, value) in query.pairs() {
         if value.is_empty() {
             continue;
         }
-        if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(&key)) {
+        if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(key)) {
             continue;
         }
         // Go's `switch column { case "and", "or" }` is case-sensitive.
