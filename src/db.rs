@@ -42,14 +42,19 @@ impl Db {
     /// connections would only contend. A read-only database keeps the pool,
     /// readers never blocking one another. A target that cannot be opened, or
     /// that is not a database, is an error here, before anything is served.
-    pub fn open(target: &str, pool_max: usize) -> AppResult<Self> {
+    pub fn open(target: &str, pool_max: usize, foreign_keys: bool) -> AppResult<Self> {
         validate_db_target(target)?;
-        Self::open_pool(target, pool_max)
+        Self::open_pool(target, pool_max, foreign_keys)
     }
 
     /// A private in-memory database backed by a single connection.
     pub fn open_in_memory() -> AppResult<Self> {
-        Self::open_pool(":memory:", 1)
+        Self::open_pool(":memory:", 1, false)
+    }
+
+    /// Like [`Self::open_in_memory`], with foreign-key enforcement enabled.
+    pub fn open_in_memory_with_foreign_keys() -> AppResult<Self> {
+        Self::open_pool(":memory:", 1, true)
     }
 
     /// Number of connections in the pool, idle or in use.
@@ -57,8 +62,8 @@ impl Db {
         self.pool.size
     }
 
-    fn open_pool(target: &str, pool_max: usize) -> AppResult<Self> {
-        let mut connections = vec![connect(target)?];
+    fn open_pool(target: &str, pool_max: usize, foreign_keys: bool) -> AppResult<Self> {
+        let mut connections = vec![connect(target, foreign_keys)?];
         // `path()` is empty for exactly the databases no other connection can
         // share, however the target spelled them: in-memory and temporary.
         let wal = if connections[0].path() == Some("") {
@@ -74,9 +79,14 @@ impl Db {
             );
             false
         } else {
-            switch_to_wal(&mut connections, pool_max.max(1), target)?
+            switch_to_wal(&mut connections, pool_max.max(1), target, foreign_keys)?
         };
-        tracing::info!(pool = connections.len(), wal, "database opened");
+        tracing::info!(
+            pool = connections.len(),
+            wal,
+            foreign_keys,
+            "database opened"
+        );
 
         Ok(Self {
             pool: Pool::new(connections),
@@ -173,16 +183,17 @@ impl Db {
     }
 }
 
-/// Open one connection with the settings every connection carries: foreign
-/// keys enforced, and writers waiting up to five seconds for a lock instead of
-/// failing at once with "database is locked". Both are per-connection
-/// settings, so they are set on each.
-fn connect(target: &str) -> AppResult<Connection> {
+/// Open one connection with the settings every connection carries: optional
+/// foreign-key enforcement, and writers waiting up to five seconds for a lock
+/// instead of failing at once with "database is locked". Both are
+/// per-connection settings, so they are set on each.
+fn connect(target: &str, foreign_keys: bool) -> AppResult<Connection> {
     let conn = Connection::open(target).map_err(ServerError::internal)?;
-    conn.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
-    )
+    let fk = if foreign_keys { "ON" } else { "OFF" };
+    conn.execute_batch(&format!(
+        "PRAGMA foreign_keys = {fk};
+         PRAGMA busy_timeout = 5000;"
+    ))
     .map_err(ServerError::internal)?;
     require_strict_identifiers(&conn)?;
     Ok(conn)
@@ -216,13 +227,18 @@ fn has_shared_cache(target: &str) -> bool {
 
 /// Switch a writable file database to WAL and complete the pool around it.
 /// Returns whether WAL is in effect.
-fn switch_to_wal(connections: &mut Vec<Connection>, size: usize, target: &str) -> AppResult<bool> {
+fn switch_to_wal(
+    connections: &mut Vec<Connection>,
+    size: usize,
+    target: &str,
+    foreign_keys: bool,
+) -> AppResult<bool> {
     // WAL is recorded in the database file, but a connection only adopts it
     // once it reads a non-empty file, so each one is switched explicitly.
     match enable_wal(&connections[0]) {
         Ok(()) => {
             while connections.len() < size {
-                let conn = connect(target)?;
+                let conn = connect(target, foreign_keys)?;
                 enable_wal(&conn).map_err(|failure| {
                     ServerError::internal(format!(
                         "a pooled connection could not be put into WAL mode: {failure}"
@@ -238,7 +254,7 @@ fn switch_to_wal(connections: &mut Vec<Connection>, size: usize, target: &str) -
         Err(WalFailure::ReadOnly) => {
             tracing::info!("database is read-only; its journal mode is left as it is");
             while connections.len() < size {
-                connections.push(connect(target)?);
+                connections.push(connect(target, foreign_keys)?);
             }
             Ok(false)
         }
@@ -438,6 +454,9 @@ fn is_client_fault(msg: &str) -> bool {
         || msg.contains("FOREIGN KEY constraint failed")
         || msg.contains("UNIQUE constraint failed")
         || msg.contains("CHECK constraint failed")
+        || msg.contains("NOT NULL constraint failed")
+        || msg.contains("datatype mismatch")
+        || msg.contains("because it is a view")
         || msg.contains("too many SQL variables")
 }
 
@@ -667,7 +686,7 @@ mod tests {
             "file:books.db?mode=memory",
             "file:",
         ] {
-            assert_eq!(Db::open_pool(target, 8).unwrap().pool_size(), 1, "{target}");
+            assert_eq!(Db::open_pool(target, 8, false).unwrap().pool_size(), 1, "{target}");
         }
     }
 
@@ -693,7 +712,7 @@ mod tests {
         // Shared-cache table locks do not wait for one another: one connection.
         let dir = tempfile::tempdir().unwrap();
         let target = format!("file:{}?cache=shared", dir.path().join("b.db").display());
-        assert_eq!(Db::open_pool(&target, 4).unwrap().pool_size(), 1);
+        assert_eq!(Db::open_pool(&target, 4, false).unwrap().pool_size(), 1);
     }
 
     #[test]
@@ -747,7 +766,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("books.db");
         let target = target.to_str().unwrap();
-        let db = Db::open(target, 1).unwrap();
+        let db = Db::open(target, 1, false).unwrap();
         db.execute_sql("CREATE TABLE t (a)").unwrap();
         let select = || CompiledQuery::new("select * from t", vec![]);
 
@@ -833,7 +852,7 @@ mod tests {
 
         // A pool of one is forced for in-memory databases however many were
         // asked for: other connections could not see its tables.
-        assert_eq!(Db::open_pool(":memory:", 8).unwrap().pool_size(), 1);
+        assert_eq!(Db::open_pool(":memory:", 8, false).unwrap().pool_size(), 1);
 
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
@@ -864,7 +883,7 @@ mod tests {
     #[test]
     fn a_pool_hands_out_as_many_connections_as_it_has() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(Db::open(dir.path().join("books.db").to_str().unwrap(), 3).unwrap());
+        let db = Arc::new(Db::open(dir.path().join("books.db").to_str().unwrap(), 3, false).unwrap());
         assert_eq!(db.pool_size(), 3);
 
         // Three callers hold a connection at the same time; a fourth would

@@ -46,6 +46,7 @@ curl -s -H "Authorization: Bearer $AUTH_TOKEN" 'http://127.0.0.1:8080/books?pric
 | `--require-exp` | off | refuse tokens that carry no `exp` claim |
 | `--security-allow-table` | empty (deny all) | comma-separated tables/views |
 | `--cors-origin` | empty (CORS off) | comma-separated allowed origins, or `*` for any |
+| `--foreign-keys` | off | enforce `PRAGMA foreign_keys=ON` (SQLite / Go / `sqlite3` CLI default is off; Postgres/PostgREST always enforce) |
 
 `--db-dsn` takes a plain path (`./bookstore.sqlite3`; the file is created if
 missing) or a SQLite URI for open-time options, for example
@@ -125,11 +126,22 @@ Every response carries `X-Content-Type-Options: nosniff`.
 
 ## Foreign keys
 
-Foreign key constraints are **enforced** (`PRAGMA foreign_keys = ON`): an insert
-or update that references a missing row, or a delete that would orphan one, is
+SQLite's default is `PRAGMA foreign_keys=OFF` — a fresh `sqlite3` session does
+not enforce foreign keys until you turn them on for that connection. Go
+sqlite-rest never enabled them either. This server matches that default.
+
+PostgREST is different: it sits on PostgreSQL, where declared foreign keys are
+always enforced (there is no equivalent off-switch). Matching PostgREST's
+*HTTP shapes* does not mean matching Postgres FK policy.
+
+Pass `--foreign-keys` to run with `PRAGMA foreign_keys=ON`. Then an insert or
+update that references a missing row, or a delete that would orphan one, is
 rejected with `400 {"message":"FOREIGN KEY constraint failed"}`. The whole
 statement is rejected, so a batch with one dangling row inserts nothing.
-Schemas without foreign keys are unaffected.
+
+Schemas whose insert/update/delete **triggers** write related rows often only
+succeed with FKs left off — enabling `--foreign-keys` can make those writes
+fail even when a manual `sqlite3` insert still succeeds.
 
 ## Filters
 
@@ -285,9 +297,10 @@ and keeps its request shapes. Where it differs on purpose:
   are echoed as `Preference-Applied`. `Prefer` is parsed strictly on all routes:
   unknown `count=`/`resolution=` values answer `400` everywhere, not just on
   GET/POST.
-- **Foreign keys are enforced** (see above); Go leaves them off, so a schema
-  that only worked because constraints were ignored will start rejecting
-  writes.
+- **Foreign keys stay off by default** (see [Foreign keys](#foreign-keys)):
+  that is SQLite's own default (`PRAGMA foreign_keys=OFF`), shared with Go and
+  the `sqlite3` CLI. PostgREST/Postgres always enforce FKs; we do not copy that.
+  Pass `--foreign-keys` to opt in.
 - **`gte` and `lte`** are accepted as aliases of `ge` and `le`.
 - **Limits are enforced** (see [Limits and safety](#limits-and-safety)):
   identifiers are validated, unknown columns fail loudly, filter nesting is

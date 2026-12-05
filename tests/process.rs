@@ -160,7 +160,7 @@ fn server_survives_deeply_nested_filters() {
     let (dir, token, token_file) = credentials();
     let db = dir.path().join("books.db");
     let target = db.to_str().unwrap();
-    Db::open(target, 1)
+    Db::open(target, 1, false)
         .unwrap()
         .execute_sql(
             "CREATE TABLE test (id INTEGER PRIMARY KEY); INSERT INTO test (id) VALUES (1);",
@@ -259,7 +259,7 @@ fn empty_db_target_is_refused_at_startup() {
 fn read_only_uri_starts_and_serves_reads_only() {
     let (dir, token, token_file) = credentials();
     let db = dir.path().join("books.db");
-    Db::open(db.to_str().unwrap(), 1)
+    Db::open(db.to_str().unwrap(), 1, false)
         .unwrap()
         .execute_sql(
             "CREATE TABLE test (id INTEGER PRIMARY KEY); INSERT INTO test (id) VALUES (1);",
@@ -345,7 +345,7 @@ fn a_stalled_request_body_is_reaped_by_the_timeout() {
     let (dir, token, token_file) = credentials();
     let db = dir.path().join("books.db");
     let target = db.to_str().unwrap();
-    Db::open(target, 1)
+    Db::open(target, 1, false)
         .unwrap()
         .execute_sql("CREATE TABLE test (id INTEGER PRIMARY KEY);")
         .unwrap();
@@ -398,7 +398,7 @@ fn a_file_database_is_served_from_wal_with_the_configured_pool() {
     let (dir, token, token_file) = credentials();
     let db = dir.path().join("books.db");
     let target = db.to_str().unwrap();
-    Db::open(target, 1)
+    Db::open(target, 1, false)
         .unwrap()
         .execute_sql(
             "CREATE TABLE test (id INTEGER PRIMARY KEY); INSERT INTO test (id) VALUES (1);",
@@ -427,7 +427,7 @@ fn a_stalled_request_head_is_reaped_by_the_timeout() {
     let (dir, token, token_file) = credentials();
     let target = dir.path().join("books.db");
     let target = target.to_str().unwrap();
-    Db::open(target, 1)
+    Db::open(target, 1, false)
         .unwrap()
         .execute_sql("CREATE TABLE test (id INTEGER PRIMARY KEY)")
         .unwrap();
@@ -469,7 +469,7 @@ fn a_request_in_flight_is_let_to_finish_on_sigterm() {
     let (dir, token, token_file) = credentials();
     let db = dir.path().join("books.db");
     let target = db.to_str().unwrap();
-    Db::open(target, 1)
+    Db::open(target, 1, false)
         .unwrap()
         .execute_sql("CREATE TABLE test (id INTEGER PRIMARY KEY)")
         .unwrap();
@@ -519,7 +519,7 @@ fn require_exp_is_enforced_by_the_real_binary() {
     let (dir, token, token_file) = credentials();
     let target = dir.path().join("books.db");
     let target = target.to_str().unwrap();
-    Db::open(target, 1)
+    Db::open(target, 1, false)
         .unwrap()
         .execute_sql("CREATE TABLE test (id INTEGER PRIMARY KEY);")
         .unwrap();

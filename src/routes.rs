@@ -133,7 +133,7 @@ pub fn build_app(config: ServeConfig) -> AppResult<App> {
                 .expect("auth enabled means a token file is configured"),
         )?;
     }
-    let db = Db::open(&config.db_dsn, config.db_pool_max)?;
+    let db = Db::open(&config.db_dsn, config.db_pool_max, config.foreign_keys)?;
     // Never read when auth is disabled; the cache only stats on read.
     let token_cache = TokenFileCache::new(config.auth_token_file().cloned().unwrap_or_default());
     let state = Arc::new(AppState::new(

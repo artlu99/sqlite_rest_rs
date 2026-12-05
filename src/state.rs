@@ -95,7 +95,7 @@ mod tests {
         let target = dir.join("test.db");
         let target = target.to_str().unwrap();
         let state = Arc::new(AppState::new(
-            Db::open(target, 1).unwrap(),
+            Db::open(target, 1, false).unwrap(),
             HashSet::new(),
             TokenFileCache::new(""),
             true,

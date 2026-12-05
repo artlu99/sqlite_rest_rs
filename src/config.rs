@@ -65,6 +65,14 @@ pub struct ServeConfig {
     /// work included. A request that outruns it gets 408.
     #[arg(long, default_value_t = DEFAULT_REQUEST_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..))]
     pub request_timeout_secs: u64,
+
+    /// Enforce `PRAGMA foreign_keys=ON` on every connection. Off by default:
+    /// that is SQLite's own default (and Go / the sqlite3 CLI). PostgREST sits
+    /// on Postgres, where FKs are always on — we match SQLite, not Postgres.
+    /// Insert/update/delete triggers that write related rows often only work
+    /// with foreign keys left off.
+    #[arg(long, default_value_t = false)]
+    pub foreign_keys: bool,
 }
 
 /// Connections opened for a writable file database.

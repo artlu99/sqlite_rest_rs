@@ -115,6 +115,17 @@ pub fn make_env(allow: &[&str], schema_sql: &str) -> TestEnv {
     )
 }
 
+/// Like [`make_env`], with `PRAGMA foreign_keys=ON` (the `--foreign-keys` flag).
+pub fn make_env_with_foreign_keys(allow: &[&str], schema_sql: &str) -> TestEnv {
+    env_with(
+        Db::open_in_memory_with_foreign_keys().unwrap(),
+        allow,
+        schema_sql,
+        false,
+        false,
+    )
+}
+
 /// Env with JWT auth disabled (`--auth-disabled`).
 pub fn make_env_no_auth(allow: &[&str], schema_sql: &str) -> TestEnv {
     env_with(
@@ -140,9 +151,20 @@ pub fn make_env_exp_required(allow: &[&str], schema_sql: &str) -> TestEnv {
 /// Env over a file-backed database in `dir`, where the connection pool and
 /// WAL journalling apply, as they do for a real server.
 pub fn make_env_on_disk(dir: &Path, pool_max: usize, allow: &[&str], schema_sql: &str) -> TestEnv {
+    make_env_on_disk_with(dir, pool_max, allow, schema_sql, false)
+}
+
+/// Like [`make_env_on_disk`], optionally with foreign-key enforcement.
+pub fn make_env_on_disk_with(
+    dir: &Path,
+    pool_max: usize,
+    allow: &[&str],
+    schema_sql: &str,
+    foreign_keys: bool,
+) -> TestEnv {
     let target = dir.join("test.db");
     env_with(
-        Db::open(target.to_str().unwrap(), pool_max).unwrap(),
+        Db::open(target.to_str().unwrap(), pool_max, foreign_keys).unwrap(),
         allow,
         schema_sql,
         false,

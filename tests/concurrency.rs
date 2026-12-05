@@ -154,13 +154,14 @@ async fn reads_do_not_queue_behind_a_writer_waiting_for_the_lock() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_connection_in_the_pool_enforces_foreign_keys() {
     let dir = tempfile::tempdir().unwrap();
-    let env = make_env_on_disk(
+    let env = make_env_on_disk_with(
         dir.path(),
         4,
         &["child"],
         "CREATE TABLE parent (id INTEGER PRIMARY KEY);
          CREATE TABLE child (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parent(id));
          INSERT INTO parent (id) VALUES (1);",
+        true,
     );
 
     for round in 0..3 {

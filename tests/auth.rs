@@ -398,12 +398,12 @@ async fn internal_errors_answer_with_a_fixed_body() {
     // Fault 2: a database opened read-only is written to.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("books.db");
-    Db::open(path.to_str().unwrap(), 1)
+    Db::open(path.to_str().unwrap(), 1, false)
         .unwrap()
         .execute_sql("CREATE TABLE books (id INTEGER);")
         .unwrap();
     let env = make_env_on(
-        Db::open(&format!("file:{}?mode=ro", path.display()), 1).unwrap(),
+        Db::open(&format!("file:{}?mode=ro", path.display()), 1, false).unwrap(),
         &["books"],
         "",
     );

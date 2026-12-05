@@ -325,7 +325,7 @@ async fn unknown_identifiers_fail_loudly_in_every_slot() {
 // ---------------------------------------------------------------------------
 
 fn family() -> TestEnv {
-    make_env(
+    make_env_with_foreign_keys(
         &["parent", "child"],
         "CREATE TABLE parent (id INTEGER PRIMARY KEY);
          CREATE TABLE child (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parent(id));
@@ -341,7 +341,7 @@ async fn expect_fk_error(resp: Response) {
     assert_eq!(body["message"], "FOREIGN KEY constraint failed");
 }
 
-/// Foreign keys are enforced on every write path (see README "Foreign keys").
+/// With `--foreign-keys`, constraints are enforced on every write path.
 #[tokio::test]
 async fn foreign_keys_are_enforced_on_every_write_path() {
     let env = family();
@@ -643,12 +643,12 @@ fn opening_a_file_applies_connection_settings() {
 
     // Opening creates the file, with the pool that was asked for...
     assert!(!path.exists());
-    let db = Db::open(target, 4).unwrap();
+    let db = Db::open(target, 4, true).unwrap();
     assert!(path.exists());
     assert_eq!(db.pool_size(), 4);
 
-    // ...with foreign keys enforced, writers waiting for locks, and readers
-    // and the writer no longer blocking each other.
+    // ...with foreign keys enforced when asked for, writers waiting for locks,
+    // and readers and the writer no longer blocking each other.
     assert_eq!(pragma(&db, "foreign_keys"), json!({"foreign_keys": 1}));
     assert_eq!(pragma(&db, "busy_timeout"), json!({"timeout": 5000}));
     assert_eq!(pragma(&db, "journal_mode"), json!({"journal_mode": "wal"}));
@@ -670,7 +670,8 @@ fn opening_a_file_applies_connection_settings() {
 fn opening_in_memory_applies_the_same_settings() {
     let db = Db::open_in_memory().unwrap();
     assert_eq!(db.pool_size(), 1);
-    assert_eq!(pragma(&db, "foreign_keys"), json!({"foreign_keys": 1}));
+    // Go parity: foreign keys stay off unless `--foreign-keys` is set.
+    assert_eq!(pragma(&db, "foreign_keys"), json!({"foreign_keys": 0}));
     assert_eq!(pragma(&db, "busy_timeout"), json!({"timeout": 5000}));
     // WAL needs its sidecar files; an in-memory database keeps its own mode.
     assert_eq!(
@@ -688,7 +689,7 @@ fn wal_is_enabled_only_where_the_server_can_write() {
     // Read-only: the file is not touched, and the server still reads it.
     let path = dir.path().join("plain.db");
     plain_database(&path);
-    let db = Db::open(&format!("file:{}?mode=ro", path.display()), 2).unwrap();
+    let db = Db::open(&format!("file:{}?mode=ro", path.display()), 2, false).unwrap();
     assert_eq!(
         pragma(&db, "journal_mode"),
         json!({"journal_mode": "delete"})
@@ -703,7 +704,7 @@ fn wal_is_enabled_only_where_the_server_can_write() {
     assert_eq!(journal_mode(&path), "delete");
 
     // In-memory by URI: one connection, no WAL to speak of.
-    let db = Db::open("file:books?mode=memory&cache=shared", 4).unwrap();
+    let db = Db::open("file:books?mode=memory&cache=shared", 4, false).unwrap();
     assert_eq!(db.pool_size(), 1);
     assert_eq!(
         pragma(&db, "journal_mode"),
@@ -714,7 +715,7 @@ fn wal_is_enabled_only_where_the_server_can_write() {
     // so the connections cannot run at once. Nothing is switched.
     let shared = dir.path().join("shared.db");
     let target = format!("file:{}?cache=shared", shared.display());
-    let db = Db::open(&target, 4).unwrap();
+    let db = Db::open(&target, 4, false).unwrap();
     assert_eq!(db.pool_size(), 1);
     assert_eq!(
         pragma(&db, "journal_mode"),
@@ -735,12 +736,12 @@ fn a_database_that_cannot_switch_to_wal_still_opens() {
     plain_database(&path);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
 
-    let db = Db::open(path.to_str().unwrap(), 2).unwrap();
+    let db = Db::open(path.to_str().unwrap(), 2, false).unwrap();
     assert_eq!(
         pragma(&db, "journal_mode"),
         json!({"journal_mode": "delete"})
     );
-    assert_eq!(pragma(&db, "foreign_keys"), json!({"foreign_keys": 1}));
+    assert_eq!(pragma(&db, "foreign_keys"), json!({"foreign_keys": 0}));
     assert_eq!(
         db.query_json(&CompiledQuery::new("select * from t", vec![]))
             .unwrap()
@@ -764,7 +765,7 @@ fn a_file_that_is_not_a_database_is_refused_at_startup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("books.db");
     std::fs::write(&path, b"not a database, whatever the name says").unwrap();
-    let err = Db::open(path.to_str().unwrap(), 2).unwrap_err();
+    let err = Db::open(path.to_str().unwrap(), 2, false).unwrap_err();
     assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(
         err.message.contains("file is not a database"),
@@ -778,15 +779,15 @@ fn read_only_uris_open_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("books.db");
     let target = path.to_str().unwrap();
-    Db::open(target, 1).unwrap();
+    Db::open(target, 1, false).unwrap();
 
-    let db = Db::open(&format!("file:{target}?mode=ro"), 1).unwrap();
+    let db = Db::open(&format!("file:{target}?mode=ro"), 1, false).unwrap();
     let err = db.execute_sql("CREATE TABLE t (x)").unwrap_err();
     assert!(err.message.contains("readonly"), "{}", err.message);
 
     // A read-only open never creates the file.
     let missing = dir.path().join("missing.db");
-    let err = Db::open(&format!("file:{}?mode=ro", missing.display()), 1).unwrap_err();
+    let err = Db::open(&format!("file:{}?mode=ro", missing.display()), 1, false).unwrap_err();
     assert!(!missing.exists());
     assert!(err.message.contains("unable to open"), "{}", err.message);
 }
@@ -797,7 +798,7 @@ fn targets_that_would_not_mean_what_they_say_are_refused() {
     // database literally called `books.db?_journal_mode=WAL` and serve that.
     let dir = tempfile::tempdir().unwrap();
     let dsn = dir.path().join("books.db?_journal_mode=WAL");
-    let err = Db::open(dsn.to_str().unwrap(), 1).unwrap_err();
+    let err = Db::open(dsn.to_str().unwrap(), 1, false).unwrap_err();
     assert!(
         err.message.contains("file:books.db?mode=ro"),
         "{}",
@@ -805,6 +806,6 @@ fn targets_that_would_not_mean_what_they_say_are_refused() {
     );
     assert!(!dsn.exists());
 
-    let err = Db::open("", 1).unwrap_err();
+    let err = Db::open("", 1, false).unwrap_err();
     assert!(err.message.contains("empty"), "{}", err.message);
 }
