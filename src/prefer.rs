@@ -28,6 +28,33 @@ pub struct Preference {
     pub resolution: ResolutionMethod,
     pub count: CountMethod,
     pub return_method: ReturnMethod,
+    /// Set when the request named `return=` explicitly, so the response can
+    /// echo it as `Preference-Applied` the way PostgREST does. The default
+    /// (absent Prefer) is still minimal, but without that header.
+    pub return_explicit: bool,
+}
+
+impl Preference {
+    /// `Preference-Applied` value naming the preferences that were honored,
+    /// PostgREST-style (`return=…`, `count=exact`), or `None` when none were
+    /// named on the request.
+    pub fn preference_applied(self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.return_explicit {
+            parts.push(match self.return_method {
+                ReturnMethod::Minimal => "return=minimal",
+                ReturnMethod::Representation => "return=representation",
+            });
+        }
+        if self.count == CountMethod::Exact {
+            parts.push("count=exact");
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(", "))
+        }
+    }
 }
 
 /// Parse the `Prefer` header on every route. Unknown `count`/`resolution`
@@ -67,11 +94,17 @@ pub fn parse_preference(headers: &HeaderMap) -> AppResult<Preference> {
                 }
             },
             // Go has no `return` handling at all (query.go "// TODO: retrun");
-            // Rust honors the preference as a documented divergence but ignores
-            // unknown values the way Go ignores the whole key.
+            // Rust honors it like PostgREST. Unknown values are ignored the
+            // way Go ignores the whole key.
             "return" => match value.to_ascii_lowercase().as_str() {
-                "representation" => pref.return_method = ReturnMethod::Representation,
-                "minimal" => pref.return_method = ReturnMethod::Minimal,
+                "representation" => {
+                    pref.return_method = ReturnMethod::Representation;
+                    pref.return_explicit = true;
+                }
+                "minimal" => {
+                    pref.return_method = ReturnMethod::Minimal;
+                    pref.return_explicit = true;
+                }
                 _ => {}
             },
             _ => {}
@@ -94,13 +127,29 @@ mod tests {
 
     #[test]
     fn unknown_return_values_are_ignored_like_go() {
+        let bogus = pref("return=bogus").unwrap();
+        assert_eq!(bogus.return_method, ReturnMethod::Minimal);
+        assert!(!bogus.return_explicit);
+
+        let rep = pref("return=representation").unwrap();
+        assert_eq!(rep.return_method, ReturnMethod::Representation);
+        assert!(rep.return_explicit);
         assert_eq!(
-            pref("return=bogus").unwrap().return_method,
-            ReturnMethod::Minimal
+            rep.preference_applied().as_deref(),
+            Some("return=representation")
         );
+
+        let minimal = pref("return=minimal").unwrap();
+        assert!(minimal.return_explicit);
         assert_eq!(
-            pref("return=representation").unwrap().return_method,
-            ReturnMethod::Representation
+            minimal.preference_applied().as_deref(),
+            Some("return=minimal")
+        );
+
+        let both = pref("return=representation, count=exact").unwrap();
+        assert_eq!(
+            both.preference_applied().as_deref(),
+            Some("return=representation, count=exact")
         );
     }
 

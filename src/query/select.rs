@@ -101,6 +101,41 @@ pub fn compile_content_range(params: &SelectParams, total: &str) -> String {
     }
 }
 
+/// Which PostgREST `contentRangeH` shape a mutation uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationRangeKind {
+    /// PATCH/PUT: `contentRangeH 0 (n-1) total` → `0-(n-1)/*` or `*/*` when n=0.
+    Update,
+    /// POST/DELETE: `contentRangeH 1 0 total` → always `*/*` (or `*/n` with count).
+    InsertOrDelete,
+}
+
+/// Mutation `Content-Range`, matching PostgREST's `RangeQuery.contentRangeH`.
+pub fn mutation_content_range(
+    kind: MutationRangeKind,
+    affected: usize,
+    count_exact: bool,
+) -> String {
+    let total: Option<usize> = count_exact.then_some(affected);
+    let (lower, upper): (i64, i64) = match kind {
+        MutationRangeKind::Update => (0, affected as i64 - 1),
+        MutationRangeKind::InsertOrDelete => (1, 0),
+    };
+    // PostgREST: range is "*" unless total ≠ Just 0 and lower ≤ upper.
+    let total_not_zero = total != Some(0);
+    let from_in_range = lower <= upper;
+    let range = if total_not_zero && from_in_range {
+        format!("{lower}-{upper}")
+    } else {
+        "*".to_string()
+    };
+    let total_s = match total {
+        Some(n) => n.to_string(),
+        None => "*".to_string(),
+    };
+    format!("{range}/{total_s}")
+}
+
 /// The filters joined with `and`, collecting their bound values in order.
 fn filter_clause(filters: &[CompiledParam], bound: &mut Vec<SqlValue>) -> String {
     let exprs: Vec<&str> = filters
@@ -318,6 +353,57 @@ fn parse_int_strconv(s: &str) -> AppResult<i64> {
 mod tests {
     use super::*;
     use axum::http::{HeaderValue, StatusCode};
+
+    #[test]
+    fn mutation_content_range_matches_postgrest() {
+        // PATCH/PUT: 0-(n-1)/* when n>0, */* when n=0; /n with count=exact.
+        assert_eq!(
+            mutation_content_range(MutationRangeKind::Update, 1, false),
+            "0-0/*"
+        );
+        assert_eq!(
+            mutation_content_range(MutationRangeKind::Update, 2, false),
+            "0-1/*"
+        );
+        assert_eq!(
+            mutation_content_range(MutationRangeKind::Update, 3, false),
+            "0-2/*"
+        );
+        assert_eq!(
+            mutation_content_range(MutationRangeKind::Update, 0, false),
+            "*/*"
+        );
+        assert_eq!(
+            mutation_content_range(MutationRangeKind::Update, 1, true),
+            "0-0/1"
+        );
+        assert_eq!(
+            mutation_content_range(MutationRangeKind::Update, 0, true),
+            "*/0"
+        );
+
+        // POST/DELETE: always */* (or */n with count).
+        assert_eq!(
+            mutation_content_range(MutationRangeKind::InsertOrDelete, 1, false),
+            "*/*"
+        );
+        assert_eq!(
+            mutation_content_range(MutationRangeKind::InsertOrDelete, 5, false),
+            "*/*"
+        );
+        assert_eq!(
+            mutation_content_range(MutationRangeKind::InsertOrDelete, 0, false),
+            "*/*"
+        );
+        assert_eq!(
+            mutation_content_range(MutationRangeKind::InsertOrDelete, 1, true),
+            "*/1"
+        );
+        assert_eq!(
+            mutation_content_range(MutationRangeKind::InsertOrDelete, 0, true),
+            "*/0"
+        );
+    }
 
     /// What `GET {uri}` compiles to.
     fn select(uri: &str, headers: &HeaderMap) -> AppResult<CompiledQuery> {

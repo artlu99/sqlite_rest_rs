@@ -20,12 +20,14 @@ async fn delete_no_table_surfaces_sqlite_error() {
     );
 }
 
-/// Go DeleteFromEmptyTable: deleting from an empty table is a 202 no-op.
+/// PostgREST: deleting from an empty table is a 204 no-op.
 #[tokio::test]
 async fn delete_from_empty_table() {
     let env = make_env(&["test"], "CREATE TABLE test (id INTEGER, s TEXT);");
     let resp = send(env.app(), json_req("DELETE", "/test", &env.bearer(), "")).await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(resp.headers().get("content-type").is_none());
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "*/*");
     assert!(body_bytes(resp.into_body()).await.is_empty());
 }
 
@@ -40,7 +42,7 @@ async fn delete_from_non_empty_table() {
     let auth = env.bearer();
 
     let resp = send(env.app(), json_req("DELETE", "/test", &auth, "")).await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
     let rows = body_json(
         send(env.app(), get("/test?select=id", &auth))
@@ -62,7 +64,7 @@ async fn delete_with_filter() {
     let auth = env.bearer();
 
     let resp = send(env.app(), json_req("DELETE", "/test?id=gt.1", &auth, "")).await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
     let rows = body_json(
         send(env.app(), get("/test?select=id", &auth))
@@ -94,7 +96,12 @@ async fn delete_return_representation() {
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("Preference-Applied").unwrap(),
+        "return=representation"
+    );
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "*/*");
     let body = body_json(resp.into_body()).await;
     assert_eq!(body, serde_json::json!([{"id": 2, "s": "b"}]));
 

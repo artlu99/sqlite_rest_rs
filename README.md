@@ -230,19 +230,36 @@ must stay read-only off the allowlist or serve their database with a read-only
 
 ## Writes
 
+Mutation status codes follow [PostgREST](https://docs.postgrest.org/):
+
 ```
-POST   /books      # 201; object or array of objects
-PATCH  /books?id=eq.1   # 202; filters optional
-PUT    /books?id=eq.1   # 200; filters REQUIRED (hint: "expect to specifiy primary key query", Go typo kept)
-DELETE /books?id=eq.1   # 202
+POST   /books           # 201 Created; empty body by default
+PATCH  /books?id=eq.1   # 204 No Content; filters optional
+PUT    /books?id=eq.1   # 204 No Content; filters REQUIRED (hint: "expect to specifiy primary key query", Go typo kept)
+DELETE /books?id=eq.1   # 204 No Content
 ```
+
+Without `Prefer: return=representation`, those successes have an **empty body and
+no `Content-Type`**. With `return=representation`, PATCH/PUT/DELETE answer
+`200` (POST still `201`) with a JSON array of affected rows and
+`Preference-Applied: return=representation`. An explicit `return=minimal` is
+echoed the same way.
+
+Every successful write carries `Content-Range`, PostgREST-style:
+
+- PATCH/PUT: `0-(n-1)/*` when `n` rows were touched, or `*/*` when none were;
+  with `Prefer: count=exact`, the `*` after the slash becomes `n` (so `0-0/1`,
+  or `*/0` when nothing matched).
+- POST/DELETE: `*/*`, or `*/n` with `count=exact`.
 
 Preferences:
 
 - `Prefer: return=representation` — respond with the affected rows (`RETURNING *`).
 - `Prefer: resolution=merge-duplicates|ignore-duplicates` — upsert; target columns
   via `?on_conflict=col1,col2`.
-- `Prefer: count=exact` — total count in `Content-Range`, status `206`.
+- `Prefer: count=exact` — on GET, total in `Content-Range` and status `206`; on
+  writes, puts the affected-row count after the `/` in `Content-Range` and
+  echoes `count=exact` in `Preference-Applied`.
 
 Empty JSON payloads (`[]`, `[{}]`) answer `400` hint `no columns to insert`, like Go.
 
@@ -255,13 +272,17 @@ and keeps its request shapes. Where it differs on purpose:
   `Server: sqlite_rest_rs/<version>` (success and error, like Go), instead of
   Go's `sqlite-rest/<version> ...`. Same header behaviour, different value —
   so logs and traces show which implementation served a request.
-- **Every response declares `Content-Type: application/json`** — success and
-  error, with a body or empty (201/202 empty mutation responses, 405s). Go
-  labels its JSON error bodies `text/plain; charset=utf-8` and omits the
-  header on empty bodies. Remote consumers' SDKs gate JSON decoding on the
-  header, so every response here names its media type.
+- **Mutation statuses and `Content-Range` match PostgREST**, not Go: PATCH/PUT/DELETE
+  are `204` (or `200` with `return=representation`); POST stays `201`. Minimal
+  writes have an empty body and omit `Content-Type`. Writes always carry
+  `Content-Range` (`0-(n-1)/*` on updates, `*/*` on inserts/deletes; the total
+  after `/` is filled in under `count=exact`). JSON responses (reads, errors,
+  and `return=representation`) still declare `application/json`. Go used
+  `202` for PATCH/DELETE, sent no mutation `Content-Range`, and labeled error
+  bodies `text/plain`.
 - **`Prefer: return=representation` is honored** on POST/PATCH/PUT/DELETE via
-  SQLite `RETURNING`; Go ignores it. `Prefer` is parsed strictly on all routes:
+  SQLite `RETURNING`; Go ignores it. Explicit `return=` / `count=exact` values
+  are echoed as `Preference-Applied`. `Prefer` is parsed strictly on all routes:
   unknown `count=`/`resolution=` values answer `400` everywhere, not just on
   GET/POST.
 - **Foreign keys are enforced** (see above); Go leaves them off, so a schema

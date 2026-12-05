@@ -3,10 +3,11 @@ use crate::auth::require_jwt;
 use crate::config::ServeConfig;
 use crate::db::Db;
 use crate::error::{AppResult, ServerError};
-use crate::prefer::{CountMethod, ReturnMethod, parse_preference};
+use crate::prefer::{CountMethod, Preference, ReturnMethod, parse_preference};
 use crate::query::{
-    RequestQuery, SelectParams, compile_content_range, compile_delete, compile_exact_count,
-    compile_insert, compile_select, compile_update, compile_update_single,
+    MutationRangeKind, RequestQuery, SelectParams, compile_content_range, compile_delete,
+    compile_exact_count, compile_insert, compile_select, compile_update, compile_update_single,
+    mutation_content_range,
 };
 use crate::state::AppState;
 use crate::token_cache::{TokenFileCache, check_token_file};
@@ -361,7 +362,7 @@ async fn handle_select(
     // count and the `Content-Range` header reuse the same parsed request.
     let query = RequestQuery::parse(&uri);
     let params = SelectParams::parse(&table, &query, &headers)?;
-    let rows = state.db_query_json(compile_select(&params)).await?;
+    let (rows, _) = state.db_query_json(compile_select(&params)).await?;
 
     // Go parses preferences only after the select has run, so an invalid
     // query surfaces before an invalid Prefer header does.
@@ -399,13 +400,25 @@ async fn handle_insert(
     let rows = parse_payload_rows(&body.0)?;
     let compiled = compile_insert(&table, &RequestQuery::parse(&uri), &rows, preference)?;
 
+    // PostgREST: POST is 201 Created; body only with return=representation.
     if preference.return_method == ReturnMethod::Representation {
-        let returned = state.db_query_json(compiled).await?;
-        return Ok(json_status(StatusCode::CREATED, returned));
+        let (returned, affected) = state.db_query_json(compiled).await?;
+        return Ok(json_mutation(
+            StatusCode::CREATED,
+            preference,
+            MutationRangeKind::InsertOrDelete,
+            affected,
+            returned,
+        ));
     }
 
-    state.db_execute(compiled).await?;
-    Ok(empty_status(StatusCode::CREATED))
+    let affected = state.db_execute(compiled).await?;
+    Ok(empty_mutation(
+        StatusCode::CREATED,
+        preference,
+        Some(MutationRangeKind::InsertOrDelete),
+        affected,
+    ))
 }
 
 async fn handle_update(
@@ -419,13 +432,25 @@ async fn handle_update(
     let row = parse_payload_object(&body.0)?;
     let compiled = compile_update(&table, &RequestQuery::parse(&uri), &row, false, preference)?;
 
+    // PostgREST PATCH: 204 empty by default; 200 + rows with return=representation.
     if preference.return_method == ReturnMethod::Representation {
-        let returned = state.db_query_json(compiled).await?;
-        return Ok(json_status(StatusCode::ACCEPTED, returned));
+        let (returned, affected) = state.db_query_json(compiled).await?;
+        return Ok(json_mutation(
+            StatusCode::OK,
+            preference,
+            MutationRangeKind::Update,
+            affected,
+            returned,
+        ));
     }
 
-    state.db_execute(compiled).await?;
-    Ok(empty_status(StatusCode::ACCEPTED))
+    let affected = state.db_execute(compiled).await?;
+    Ok(empty_mutation(
+        StatusCode::NO_CONTENT,
+        preference,
+        Some(MutationRangeKind::Update),
+        affected,
+    ))
 }
 
 async fn handle_update_single(
@@ -439,13 +464,25 @@ async fn handle_update_single(
     let row = parse_payload_object(&body.0)?;
     let compiled = compile_update_single(&table, &RequestQuery::parse(&uri), &row, preference)?;
 
+    // PUT is our single-row update (not a PostgREST verb); same status shape as PATCH.
     if preference.return_method == ReturnMethod::Representation {
-        let returned = state.db_query_json(compiled).await?;
-        return Ok(json_status(StatusCode::OK, returned));
+        let (returned, affected) = state.db_query_json(compiled).await?;
+        return Ok(json_mutation(
+            StatusCode::OK,
+            preference,
+            MutationRangeKind::Update,
+            affected,
+            returned,
+        ));
     }
 
-    state.db_execute(compiled).await?;
-    Ok(empty_status(StatusCode::OK))
+    let affected = state.db_execute(compiled).await?;
+    Ok(empty_mutation(
+        StatusCode::NO_CONTENT,
+        preference,
+        Some(MutationRangeKind::Update),
+        affected,
+    ))
 }
 
 async fn handle_delete(
@@ -457,13 +494,25 @@ async fn handle_delete(
     let preference = parse_preference(&headers)?;
     let compiled = compile_delete(&table, &RequestQuery::parse(&uri), preference)?;
 
+    // PostgREST DELETE: 204 empty by default; 200 + rows with return=representation.
     if preference.return_method == ReturnMethod::Representation {
-        let returned = state.db_query_json(compiled).await?;
-        return Ok(json_status(StatusCode::ACCEPTED, returned));
+        let (returned, affected) = state.db_query_json(compiled).await?;
+        return Ok(json_mutation(
+            StatusCode::OK,
+            preference,
+            MutationRangeKind::InsertOrDelete,
+            affected,
+            returned,
+        ));
     }
 
-    state.db_execute(compiled).await?;
-    Ok(empty_status(StatusCode::ACCEPTED))
+    let affected = state.db_execute(compiled).await?;
+    Ok(empty_mutation(
+        StatusCode::NO_CONTENT,
+        preference,
+        Some(MutationRangeKind::InsertOrDelete),
+        affected,
+    ))
 }
 
 fn parse_payload_rows(body: &Bytes) -> AppResult<Vec<Map<String, JsonValue>>> {
@@ -513,15 +562,54 @@ fn ensure_json_content_type(headers: &HeaderMap) -> AppResult<()> {
     Ok(())
 }
 
-/// A response with no body: the media type is still declared.
-fn empty_status(status: StatusCode) -> Response {
-    (status, json_headers()).into_response()
+/// PostgREST-shaped empty mutation (or 405) response: no body and no
+/// `Content-Type`, so clients that gate JSON decoding on the media type do
+/// not try to parse nothing. Mutations carry `Content-Range`; 405 does not.
+fn empty_mutation(
+    status: StatusCode,
+    preference: Preference,
+    range: Option<MutationRangeKind>,
+    affected: usize,
+) -> Response {
+    let mut headers = HeaderMap::new();
+    security_headers(&mut headers);
+    apply_mutation_headers(&mut headers, preference, range, affected);
+    (status, headers).into_response()
 }
 
 /// A response whose body is JSON text that was serialized upstream, row by
 /// row, rather than built as `serde_json::Value`s first.
-fn json_status(status: StatusCode, body: Vec<u8>) -> Response {
-    (status, json_headers(), Body::from(body)).into_response()
+fn json_mutation(
+    status: StatusCode,
+    preference: Preference,
+    range: MutationRangeKind,
+    affected: usize,
+    body: Vec<u8>,
+) -> Response {
+    let mut headers = json_headers();
+    apply_mutation_headers(&mut headers, preference, Some(range), affected);
+    (status, headers, Body::from(body)).into_response()
+}
+
+fn apply_mutation_headers(
+    headers: &mut HeaderMap,
+    preference: Preference,
+    range: Option<MutationRangeKind>,
+    affected: usize,
+) {
+    if let Some(kind) = range {
+        let value = mutation_content_range(kind, affected, preference.count == CountMethod::Exact);
+        headers.insert(
+            "Content-Range",
+            HeaderValue::from_str(&value).expect("Content-Range is ASCII"),
+        );
+    }
+    if let Some(applied) = preference.preference_applied() {
+        headers.insert(
+            "Preference-Applied",
+            HeaderValue::from_str(&applied).expect("Preference-Applied is ASCII"),
+        );
+    }
 }
 
 /// Go's mux answers 405 with an empty body when the path matches a table
@@ -530,5 +618,10 @@ fn json_status(status: StatusCode, body: Vec<u8>) -> Response {
 /// it: an unauthenticated request to an unsupported method answers 401, not
 /// 405, matching Go.
 async fn method_not_allowed() -> Response {
-    empty_status(StatusCode::METHOD_NOT_ALLOWED)
+    empty_mutation(
+        StatusCode::METHOD_NOT_ALLOWED,
+        Preference::default(),
+        None,
+        0,
+    )
 }

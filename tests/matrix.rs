@@ -397,9 +397,9 @@ async fn foreign_keys_are_enforced_on_every_write_path() {
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let resp = send(env.app(), json_req("DELETE", "/child", &auth, "")).await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     let resp = send(env.app(), json_req("DELETE", "/parent?id=eq.1", &auth, "")).await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
     // The refused writes left no rows behind.
     let resp = send(env.app(), get("/child?select=id&order=id", &auth)).await;
@@ -613,7 +613,7 @@ async fn sqlite_errors_name_the_problem_without_echoing_the_statement() {
 // ---------------------------------------------------------------------------
 
 fn pragma(db: &Db, name: &str) -> Value {
-    let json = db
+    let (json, _) = db
         .query_json(&CompiledQuery::new(format!("pragma {name}"), vec![]))
         .unwrap();
     let rows: Vec<Value> = serde_json::from_slice(&json).unwrap();
@@ -695,7 +695,8 @@ fn wal_is_enabled_only_where_the_server_can_write() {
     );
     assert_eq!(
         db.query_json(&CompiledQuery::new("select * from t", vec![]))
-            .unwrap(),
+            .unwrap()
+            .0,
         b"[]"
     );
     drop(db);
@@ -742,7 +743,8 @@ fn a_database_that_cannot_switch_to_wal_still_opens() {
     assert_eq!(pragma(&db, "foreign_keys"), json!({"foreign_keys": 1}));
     assert_eq!(
         db.query_json(&CompiledQuery::new("select * from t", vec![]))
-            .unwrap(),
+            .unwrap()
+            .0,
         b"[]"
     );
 

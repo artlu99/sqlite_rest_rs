@@ -106,7 +106,9 @@ impl Db {
     /// notices a change made to the schema since — the sqlite3 shell, a
     /// migration while the server runs — and prepares it again; until then
     /// it reports the old columns.
-    pub fn query_json(&self, compiled: &CompiledQuery) -> AppResult<Vec<u8>> {
+    /// Run a query and return its rows as a compact JSON array together with
+    /// how many rows that array holds (used for mutation `Content-Range`).
+    pub fn query_json(&self, compiled: &CompiledQuery) -> AppResult<(Vec<u8>, usize)> {
         let conn = self.pool.acquire();
         // Repeated SQL shapes skip SQLite's parse and plan steps.
         let mut stmt = conn.prepare_cached(&compiled.sql).map_err(db_error)?;
@@ -124,6 +126,7 @@ impl Db {
         // row and its statement cannot be borrowed at the same time, and
         // reading its cells is the row's last use.
         let mut keys = Vec::new();
+        let mut row_count = 0usize;
         if let Some(first) = rows.next().map_err(ServerError::internal)? {
             let cells = cells_of(first)?;
             keys = column_keys(
@@ -137,6 +140,7 @@ impl Db {
                     values: RowValues::Copied(&cells),
                 })
                 .map_err(ServerError::internal)?;
+            row_count = 1;
         }
         while let Some(row) = rows.next().map_err(ServerError::internal)? {
             array
@@ -145,9 +149,10 @@ impl Db {
                     values: RowValues::Live(row),
                 })
                 .map_err(ServerError::internal)?;
+            row_count += 1;
         }
         SerializeSeq::end(array).map_err(ServerError::internal)?;
-        Ok(out)
+        Ok((out, row_count))
     }
 
     pub fn query_count(&self, compiled: &CompiledQuery) -> AppResult<i64> {
@@ -732,7 +737,7 @@ mod tests {
     }
 
     fn select(db: &Db, sql: &str) -> String {
-        String::from_utf8(db.query_json(&CompiledQuery::new(sql, vec![])).unwrap()).unwrap()
+        String::from_utf8(db.query_json(&CompiledQuery::new(sql, vec![])).unwrap().0).unwrap()
     }
 
     /// The realistic case: the schema changes under a running server, from
@@ -747,7 +752,7 @@ mod tests {
         let select = || CompiledQuery::new("select * from t", vec![]);
 
         // This run leaves the statement in the cache.
-        assert_eq!(db.query_json(&select()).unwrap(), b"[]");
+        assert_eq!(db.query_json(&select()).unwrap().0, b"[]");
 
         let other = Connection::open(target).unwrap();
         other
@@ -755,10 +760,10 @@ mod tests {
                 "INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN b; UPDATE t SET b = 2;",
             )
             .unwrap();
-        assert_eq!(db.query_json(&select()).unwrap(), br#"[{"a":1,"b":2}]"#);
+        assert_eq!(db.query_json(&select()).unwrap().0, br#"[{"a":1,"b":2}]"#);
 
         other.execute_batch("ALTER TABLE t DROP COLUMN a").unwrap();
-        assert_eq!(db.query_json(&select()).unwrap(), br#"[{"b":2}]"#);
+        assert_eq!(db.query_json(&select()).unwrap().0, br#"[{"b":2}]"#);
     }
 
     /// Statements are cached, but a schema change made elsewhere (the sqlite3
@@ -771,14 +776,14 @@ mod tests {
         let select = || CompiledQuery::new("select * from t", vec![]);
 
         // This run is what leaves the statement in the cache.
-        assert_eq!(db.query_json(&select()).unwrap(), b"[]");
+        assert_eq!(db.query_json(&select()).unwrap().0, b"[]");
 
         db.execute_sql("ALTER TABLE t ADD COLUMN b; INSERT INTO t VALUES (1, 2)")
             .unwrap();
-        assert_eq!(db.query_json(&select()).unwrap(), br#"[{"a":1,"b":2}]"#);
+        assert_eq!(db.query_json(&select()).unwrap().0, br#"[{"a":1,"b":2}]"#);
 
         db.execute_sql("ALTER TABLE t DROP COLUMN a").unwrap();
-        assert_eq!(db.query_json(&select()).unwrap(), br#"[{"b":2}]"#);
+        assert_eq!(db.query_json(&select()).unwrap().0, br#"[{"b":2}]"#);
 
         // The same for a write that returns rows: its result must not lose a
         // column, and it must not be reported as failed once it has run.
@@ -789,9 +794,12 @@ mod tests {
                 vec![rusqlite::types::Value::Integer(9)],
             )
         };
-        assert_eq!(db.query_json(&insert()).unwrap(), br#"[{"x":9}]"#);
+        assert_eq!(db.query_json(&insert()).unwrap().0, br#"[{"x":9}]"#);
         db.execute_sql("ALTER TABLE u ADD COLUMN y").unwrap();
-        assert_eq!(db.query_json(&insert()).unwrap(), br#"[{"x":9,"y":null}]"#);
+        assert_eq!(
+            db.query_json(&insert()).unwrap().0,
+            br#"[{"x":9,"y":null}]"#
+        );
     }
 
     #[test]

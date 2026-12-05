@@ -46,7 +46,10 @@ impl AppState {
             .await
     }
 
-    pub async fn db_query_json(self: &Arc<Self>, compiled: CompiledQuery) -> AppResult<Vec<u8>> {
+    pub async fn db_query_json(
+        self: &Arc<Self>,
+        compiled: CompiledQuery,
+    ) -> AppResult<(Vec<u8>, usize)> {
         let this = Arc::clone(self);
         self.on_blocking_pool(move || this.db.query_json(&compiled))
             .await
@@ -156,10 +159,11 @@ mod tests {
         blocker.execute_batch("COMMIT").unwrap();
         holder.await.unwrap().unwrap();
         assert_eq!(state.db_slots.available_permits(), 1);
-        let rows = state
+        let (rows, count) = state
             .db_query_json(CompiledQuery::new(r#"select * from "test""#, vec![]))
             .await
             .unwrap();
         assert_eq!(rows, br#"[{"id":1}]"#);
+        assert_eq!(count, 1);
     }
 }

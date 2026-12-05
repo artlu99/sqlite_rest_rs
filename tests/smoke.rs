@@ -27,6 +27,10 @@ async fn insert_select_update_delete_roundtrip() {
     )
     .await;
     assert_eq!(insert.status(), StatusCode::CREATED);
+    assert_eq!(
+        insert.headers().get("Preference-Applied").unwrap(),
+        "return=representation"
+    );
     let inserted = body_json(insert.into_body()).await;
     assert_eq!(inserted[0]["title"], "Fairy Tale");
 
@@ -41,7 +45,7 @@ async fn insert_select_update_delete_roundtrip() {
         json_req("PATCH", "/books?id=eq.1", &auth, r#"{"price":9.99}"#),
     )
     .await;
-    assert_eq!(patch.status(), StatusCode::ACCEPTED);
+    assert_eq!(patch.status(), StatusCode::NO_CONTENT);
 
     let delete = send(env.app(), {
         axum::http::Request::builder()
@@ -52,15 +56,14 @@ async fn insert_select_update_delete_roundtrip() {
             .unwrap()
     })
     .await;
-    assert_eq!(delete.status(), StatusCode::ACCEPTED);
+    assert_eq!(delete.status(), StatusCode::NO_CONTENT);
 }
 
-/// Every response declares `Content-Type: application/json` — success and
-/// error, with a body or empty. Remote consumers' SDKs gate JSON decoding on
-/// the header, so an empty 201/202/405 without it fails client-side even with
-/// the right status.
+/// JSON bodies declare `Content-Type: application/json`. Minimal mutations and
+/// 405s match PostgREST: empty body, no content type (so clients that gate
+/// JSON decoding on the header do not parse nothing).
 #[tokio::test]
-async fn every_response_declares_content_type() {
+async fn content_type_matches_postgrest_mutation_shape() {
     let env = books_env(&["books"]);
     let auth = env.bearer();
 
@@ -79,7 +82,7 @@ async fn every_response_declares_content_type() {
         json_ct()
     );
 
-    // Empty mutation bodies: 201 insert, 202 patch, 202 delete.
+    // Minimal mutations: 201 insert, 204 patch/delete — empty, no Content-Type.
     let insert = send(
         env.app(),
         json_req(
@@ -91,19 +94,23 @@ async fn every_response_declares_content_type() {
     )
     .await;
     assert_eq!(insert.status(), StatusCode::CREATED);
-    assert_eq!(insert.headers().get("content-type").unwrap(), json_ct());
+    assert!(insert.headers().get("content-type").is_none());
+    assert_eq!(insert.headers().get("Content-Range").unwrap(), "*/*");
+    assert!(body_bytes(insert.into_body()).await.is_empty());
 
     let patch = send(
         env.app(),
         json_req("PATCH", "/books?id=eq.1", &auth, r#"{"price":9.99}"#),
     )
     .await;
-    assert_eq!(patch.status(), StatusCode::ACCEPTED);
-    assert_eq!(patch.headers().get("content-type").unwrap(), json_ct());
+    assert_eq!(patch.status(), StatusCode::NO_CONTENT);
+    assert!(patch.headers().get("content-type").is_none());
+    assert_eq!(patch.headers().get("Content-Range").unwrap(), "0-0/*");
     assert_eq!(
         patch.headers().get("server").unwrap(),
         HeaderValue::from_str(&format!("sqlite_rest_rs/{}", env!("CARGO_PKG_VERSION"))).unwrap()
     );
+    assert!(body_bytes(patch.into_body()).await.is_empty());
 
     let delete = send(env.app(), {
         axum::http::Request::builder()
@@ -114,8 +121,10 @@ async fn every_response_declares_content_type() {
             .unwrap()
     })
     .await;
-    assert_eq!(delete.status(), StatusCode::ACCEPTED);
-    assert_eq!(delete.headers().get("content-type").unwrap(), json_ct());
+    assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+    assert!(delete.headers().get("content-type").is_none());
+    assert_eq!(delete.headers().get("Content-Range").unwrap(), "*/*");
+    assert!(body_bytes(delete.into_body()).await.is_empty());
 
     // 405 for an unsupported method on a routed path.
     let trace = send(env.app(), {
@@ -128,11 +137,12 @@ async fn every_response_declares_content_type() {
     })
     .await;
     assert_eq!(trace.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(trace.headers().get("content-type").unwrap(), json_ct());
+    assert!(trace.headers().get("content-type").is_none());
     assert_eq!(
         trace.headers().get("x-content-type-options").unwrap(),
         "nosniff"
     );
+    assert!(body_bytes(trace.into_body()).await.is_empty());
 
     // The 405 fallback sits inside the auth middleware: without a token the
     // request is rejected as 401 before routing, matching Go.

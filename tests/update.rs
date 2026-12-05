@@ -33,14 +33,16 @@ async fn update_no_table_surfaces_sqlite_error() {
     );
 }
 
-/// Go UpdateRecords: PATCH without filters updates every row, 202 empty body.
+/// PostgREST: PATCH without filters updates every row, 204 empty body.
 #[tokio::test]
 async fn update_records_without_filters() {
     let env = test_table_env();
     let auth = env.bearer();
 
     let resp = send(env.app(), json_req("PATCH", "/test", &auth, r#"{"id":2}"#)).await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(resp.headers().get("content-type").is_none());
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-2/*");
     assert!(body_bytes(resp.into_body()).await.is_empty());
 
     let rows = body_json(
@@ -63,7 +65,9 @@ async fn update_with_filter() {
         json_req("PATCH", "/test?id=eq.100", &auth, r#"{"id":2}"#),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    // No rows matched: PostgREST still answers 204 with Content-Range */*.
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "*/*");
 
     let rows = body_json(
         send(env.app(), get("/test?select=id", &auth))
@@ -89,7 +93,8 @@ async fn update_single_entry_with_put() {
         json_req("PUT", "/test?id=eq.1", &auth, r#"{"id":1,"s":"b"}"#),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-0/*");
 
     let rows = body_json(
         send(env.app(), get("/test?select=*&order=id.asc", &auth))
@@ -139,7 +144,12 @@ async fn patch_return_representation() {
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("Preference-Applied").unwrap(),
+        "return=representation"
+    );
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-0/*");
     let body = body_json(resp.into_body()).await;
     assert_eq!(body, serde_json::json!([{"id": 1, "s": "z"}]));
 }
@@ -163,6 +173,11 @@ async fn put_return_representation() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("Preference-Applied").unwrap(),
+        "return=representation"
+    );
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-0/*");
     let body = body_json(resp.into_body()).await;
     assert_eq!(body, serde_json::json!([{"id": 1, "s": "z"}]));
 }
@@ -181,7 +196,8 @@ async fn patch_filters_are_optional_but_only_update_matching_rows() {
         json_req("PATCH", "/test?s=eq.a", &auth, r#"{"id":9}"#),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-1/*");
 
     let rows = body_json(
         send(env.app(), get("/test?select=id&order=id.asc", &auth))
@@ -192,7 +208,7 @@ async fn patch_filters_are_optional_but_only_update_matching_rows() {
     assert_eq!(rows, serde_json::json!([{"id": 2}, {"id": 9}, {"id": 9}]));
 }
 
-/// Go never parses Prefer on PATCH/PUT/DELETE: junk values are ignored.
+/// Explicit return=minimal is a no-op on the body, and is echoed as applied.
 #[tokio::test]
 async fn patch_junk_prefer_is_ignored() {
     let env = make_env(
@@ -211,7 +227,12 @@ async fn patch_junk_prefer_is_ignored() {
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        resp.headers().get("Preference-Applied").unwrap(),
+        "return=minimal, count=exact"
+    );
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "0-0/1");
 
     let updated = body_json(
         send(env.app(), get("/test?select=*&id=eq.1", &env.bearer()))

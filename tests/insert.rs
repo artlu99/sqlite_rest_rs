@@ -10,6 +10,8 @@ async fn insert_single_and_multi_row() {
 
     let one = send(env.app(), json_req("POST", "/test", &auth, r#"{"id":1}"#)).await;
     assert_eq!(one.status(), StatusCode::CREATED);
+    assert!(one.headers().get("content-type").is_none());
+    assert_eq!(one.headers().get("Content-Range").unwrap(), "*/*");
     assert!(body_bytes(one.into_body()).await.is_empty());
 
     let many = send(
@@ -46,8 +48,38 @@ async fn insert_return_representation() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(
+        resp.headers().get("Preference-Applied").unwrap(),
+        "return=representation"
+    );
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "*/*");
     let body = body_json(resp.into_body()).await;
     assert_eq!(body, serde_json::json!([{"id": 1, "s": "a"}]));
+}
+
+#[tokio::test]
+async fn insert_count_exact_sets_content_range_total() {
+    let env = make_env(
+        &["test"],
+        "CREATE TABLE test (id INTEGER PRIMARY KEY, s TEXT);",
+    );
+    let resp = send(
+        env.app(),
+        json_req_prefer(
+            "POST",
+            "/test",
+            &env.bearer(),
+            "return=representation, count=exact",
+            r#"{"id":1,"s":"a"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(resp.headers().get("Content-Range").unwrap(), "*/1");
+    assert_eq!(
+        resp.headers().get("Preference-Applied").unwrap(),
+        "return=representation, count=exact"
+    );
 }
 
 #[tokio::test]
